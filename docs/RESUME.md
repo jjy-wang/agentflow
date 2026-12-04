@@ -55,7 +55,7 @@ Java 17 / Spring Boot 3.2 / WebFlux / PostgreSQL + pgvector / Redis / RabbitMQ
 
 ## Bullet 1：Agent 运行时
 
-**简历表述**：实现 ReAct / Plan-Execute 双模式执行引擎，支持工具调用、token 预算裁剪、超长对话摘要压缩、pgvector 长期记忆召回、SSE 逐 token 流式输出与 `Last-Event-ID` 断线回放；用"最大步数 + 最大工具调用次数 + 墙钟超时 + token 预算 + 重复调用指纹"五道闸防死循环。
+**简历表述**：解决长任务 Agent"跑飞、跑断、跑不到底"三类失控：以 ReAct / Plan-Execute 双模式编排承载任务分解，计划落 `state_json` 可续跑，避免每步重新全量推理；用"最大步数 12 + 工具调用 8 次 + 墙钟 120s + token 预算 32k + 重复调用指纹 2 次"五道闸把单 run 的时长与成本锁进确定上界，超限由 `LoopGuard` 给出终止原因而非外部强杀；上下文按 token 分段裁剪、历史超 90% 触发 500 token 摘要压缩，长对话不爆窗；SSE 逐 token 输出配合 `Last-Event-ID` 事件回放，断线重连不丢事件、不重跑已执行工具（`(run_id, tool_call_id)` 幂等兜底）。
 
 **代码位置**：
 - 双模式引擎：`src/main/java/cn/com/agentflow/agent/ReActLoop.java`、`PlanExecuteLoop.java`
