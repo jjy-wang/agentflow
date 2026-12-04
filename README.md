@@ -46,6 +46,7 @@ flowchart TB
         STREAM[stream<br/>SSE 事件总线 · Last-Event-ID 回放<br/>慢消费者隔离]
         MEMORY[memory<br/>会话记忆 · pgvector 召回]
         AUDIT[audit<br/>审计哈希链 · 敏感字段脱敏]
+        MCP[mcp<br/>MCP 客户端<br/>tools/list · tools/call]
     end
 
     PG[(PostgreSQL 16<br/>+ pgvector)]
@@ -62,6 +63,7 @@ flowchart TB
     AGENT --> LLM
     AGENT --> TOOL
     AGENT --> MEMORY
+    TOOL --> MCP
     LLM --> QUOTA
     LLM --> MODEL
     TOOL --> MQ
@@ -203,9 +205,9 @@ k6 run loadtest/soak.js              # 浸泡 30 分钟
 
 | 会被问到 | 一句话回答 | 数字 |
 |---|---|---|
-| query 理解 / 要不要改写 | 不做改写（多一次模型调用，P99 +0.8~1.2s），做归一化、预检索注入、上下文压缩、输出纠偏 | 无 |
+| query 理解 / 要不要改写 | 不做模型改写（多一次调用，P99 +0.8~1.2s）；做入口归一化、规则化意图/关键词、向量空召回时关键词兜底 | 无 |
 | 检索优化提升了多少 | 候选窗口从 `topK` 放大到 `topK×3`，过滤重排后再截断：阈值过滤不再吃掉召回名额 | **Recall@5 0.80 → 1.00，Precision@5 0.32 → 0.40**（离线夹具，非线上 A/B） |
-| 支持 MCP 吗 | 未接入。工具治理层（schema 校验 / 租户授权 / 幂等 / 审批 / 审计）已就绪，MCP 只作为适配层 | 无 |
+| 支持 MCP 吗 | 已实现（streamable HTTP + JSON-RPC，默认关闭）；远端工具注册进 `ToolRegistry`，复用本地 schema 校验 / 授权 / 幂等 / 审批 | 无 |
 | 高并发怎么不雪崩 | 令牌桶"只扣不退"是真 bug，补 refund + 配额 Saga 对账 | 失败率 **81% → 0%** |
 | 工具会不会重复执行 | 请求级 `Idempotency-Key` + 执行级 `(runId, toolCallId)` 双层幂等 | 重复提交 **409** |
 

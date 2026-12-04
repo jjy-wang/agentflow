@@ -15,6 +15,8 @@
 
 | 环节 | 位置 |
 |---|---|
+| 入口归一化（去零宽/不可见字符、压缩空白、按 code point 限长） | `query/QueryNormalizer.java`、`api/AgentController.java#normalizeQuery` |
+| 规则化意图 + 关键词抽取（纯 CPU，零额外模型调用） | `query/QueryUnderstandingService.java` |
 | 预检索注入（query → embedding → pgvector → 渲染进 system prompt） | `memory/MemoryRetrievalService.java` |
 | 上下文压缩（滑窗 + 摘要） | `agent/ContextCompressor.java`、`docs/adr/0004-滑窗与摘要压缩.md` |
 | 输出协议纠偏（结构化输出不合规回灌重试） | `agent/OutputProtocolGuard.java` |
@@ -69,9 +71,10 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 - `content_hash` + `(tenant_id, content_hash)` 唯一约束做写入去重，重复记忆不会污染候选集。
 - 余弦相似度阈值 0.75：宁可少召回也不塞噪声，这是**取舍**，面试官问"阈值怎么定的"就答这个。
 - 时效衰减 `score = similarity × weight × exp(-λ × 天数)`：陈旧但高相似的记忆自动下沉。
+- 关键词兜底：向量召回为空（全部低于阈值，或 embedding 降级返回空向量）时，用 query 里的关键词做一次 `ILIKE` 字面召回，避免"一条记忆都用不上"；字面命中率作为相似度参与同一套重排（`memory/VectorMemory.java#keywordRecall`）。
 - 全链路降级：embedding 超时、维度不符、向量库异常一律降级为"无记忆"，绝不让召回故障拖垮 run。
 
-**没做的**：没有 rerank 模型、没有混合检索（BM25 + 向量）、没有线上召回率监控。追问就直说，并给出下一步排序。
+**没做的**：没有 rerank 模型、没有 BM25、没有线上召回率监控。追问就直说，并给出下一步排序。
 
 ---
 
@@ -79,9 +82,26 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 
 **30 秒回答**
 
-当前**没有接入 MCP**，工具层是自研的 `Tool` 抽象。这不是能力缺口，而是治理顺序：MCP 解决的是"工具怎么发现和调用"，真正难的是"调用前后怎么管"——schema 校验、租户授权、幂等、审批、审计、超时。我们先把治理层做完了，MCP 只需要作为一层适配接进来。
+已实现 MCP 客户端接入，但**默认关闭**（`agentflow.mcp.enabled=false`）。做法是把 MCP 当"工具来源"而不是"另一套执行链路"：启动时对配置的 Server 发 `initialize` + `tools/list`，把远端工具转成现有的 `ToolMeta` 注册进 `ToolRegistry`；调用时走原来的 `ToolExecutor`。schema 校验、租户授权、`(runId, toolCallId)` 幂等、高风险审批、审计全部自动继承。
 
-**现有工具治理（接 MCP 时要复用的部分）**
+**代码证据**
+
+| 内容 | 位置 |
+|---|---|
+| JSON-RPC 客户端（initialize / notifications/initialized / tools/list / tools/call） | `mcp/McpClient.java` |
+| 启动期拉取并注册（失败只告警，不阻断启动） | `mcp/McpToolRegistrar.java` |
+| 动态注册入口（重名、非法名、缺 schema 直接跳过） | `tool/ToolRegistry.java#registerDynamic` |
+| 配置 | `agentflow.mcp.*`（见 `application.yml`） |
+
+**为什么默认关闭**：远端 Server 不受我们控制——连不上、一次返回上千个工具、工具名冲突都会影响启动与 prompt 体积。所以关闭时完全不发起网络连接；开启后单个 Server 最多注册 50 个工具，工具名统一加 `mcp_<server>_` 前缀。
+
+**被追问要主动交代的边界**
+
+- 只实现 streamable HTTP + JSON-RPC，**没有实现 stdio 传输**，也不解析 `text/event-stream` 分帧。
+- 只接 tools，没做 MCP resources / prompts。
+- 没有生产环境的 MCP Server 实测数据，只有本地联调。
+
+**现有工具治理（MCP 复用的就是这套）**
 
 | 能力 | 位置 |
 |---|---|
@@ -91,15 +111,12 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 | 风险分级与人工审批 | `agent/ReActLoop.java`、`run/ApprovalService.java` |
 | 输出脱敏与注入防护 | `audit/SensitiveMasker.java`、`guard/PromptInjectionGuard.java` |
 
-**如果追问"让你接，怎么接"**
+**如果追问"远端工具凭什么可信"**
 
-1. 加 `McpToolSource`：启动时对配置的 MCP Server 发 `tools/list`，把每个工具转成现有 `ToolMeta`（name / description / JSON Schema），注册进 `ToolRegistry`。
-2. 调用侧不改治理：`tools/call` 的结果包装成同一个 `ToolResult`，仍然走 `ToolExecutor`，因此幂等、审计、审批、超时全部自动继承。
-3. 传输层支持 stdio（本地进程）和 streamable HTTP（远端），统一加连接超时、单次调用超时、结果大小上限。
-4. 信任边界：远端工具默认不授权，必须显式加白名单；返回内容进 `PromptInjectionGuard` 再进上下文。
-5. 风险分级：MCP 工具默认按"中风险"处理，写操作要求审批。
-
-**边界**：以上是设计，代码尚未落地，不要说"已支持 MCP"。
+- 远端工具默认**不在任何租户的授权列表里**，必须显式写 `t_tool_grant` 才能被模型看到。
+- 远端 `inputSchema` 在本地还会被 `ToolExecutor` 再校验一次，参数幻觉在本地就被拦。
+- 风险等级默认 2（中风险），可配置到 3 走人工审批。
+- 返回结果按普通工具结果处理，超过上下文预算会被截断，不额外豁免。
 
 ---
 
@@ -175,7 +192,7 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 |---|---|
 | "支撑百万 QPS / 高可用多活" | 没有集群实测，一问就露 |
 | "检索准确率提升 25%" | 只有离线夹具的相对差异，没有线上 A/B |
-| "已支持 MCP" | 代码里没有，追问细节必翻车 |
+| "MCP 生产验证过" | 只做了本地联调，默认还是关闭状态 |
 | "覆盖率 90%" | 只有 209 个用例，没有覆盖率结论就不要报 |
 | "用了 pgvector 所以比专用向量库快" | 没做过对比压测 |
 
@@ -183,9 +200,9 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 
 | 问题 | 一句话答案 | 硬数字 |
 |---|---|---|
-| query 理解 | 不做改写，做工程化处理 | 无 |
+| query 理解 | 不做模型改写；入口归一化 + 意图/关键词，向量空召回时关键词兜底 | 无 |
 | 检索优化 | 候选窗口 topK → topK×3 | Recall@5 0.80 → 1.00 |
-| MCP | 未接入，治理层已就绪 | 无 |
+| MCP | 已实现接入（HTTP + JSON-RPC），默认关闭 | 无 |
 | 并发雪崩 | 令牌桶只扣不退，补 refund | 失败率 81% → 0% |
 | 幂等 | Redis 状态机 + Lua CAS + 工具二级幂等 | 重复请求 409 |
 | 断线 | Last-Event-ID 回放 + 慢消费者隔离 | — |

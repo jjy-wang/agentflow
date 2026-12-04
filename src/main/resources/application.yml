@@ -163,6 +163,10 @@ agentflow:
     memory-pre-retrieval:               # 开跑前召回一次长期记忆注入 system prompt
       enabled: true
       top-k: 5
+    query-understanding:                # 纯 CPU：归一化 + 规则化意图/关键词，不额外调用模型
+      enabled: true
+      max-chars: 8000                   # 与 RunRequest 校验上限对齐；按 code point 截断避免切断代理对
+      max-keywords: 8
     token-budget-ratio:
       system: 0.10
       tools: 0.15
@@ -172,6 +176,12 @@ agentflow:
     parallel:
       enabled: true                     # 同轮多个工具调用有界并行
       max-concurrency: 4                # 在途工具上限；关闭后退回串行
+  mcp:                                  # MCP 远端工具接入：默认关闭，关闭时不发起任何网络连接
+    enabled: ${MCP_ENABLED:false}
+    timeout-ms: 5000
+    max-tools-per-server: 50            # 防止远端一次返回上千个工具撑爆 prompt
+    default-risk-level: 2               # 远端工具默认中风险；高风险工具仍需人工审批
+    servers: []                         # 示例：- name: files  url: http://localhost:7000/mcp
   approval:
     timeout: 30m                        # 超时未裁决的审批单由对账任务/审批入口惰性收敛为 TIMEOUT
   stream:

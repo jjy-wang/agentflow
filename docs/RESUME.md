@@ -34,6 +34,10 @@ Java 17 / Spring Boot 3.2 / WebFlux / PostgreSQL + pgvector / Redis / RabbitMQ
 
 8. 检索召回优化：发现"候选窗口 = topK"与相似度阈值过滤叠加会吃掉召回名额（窗口内被过滤几条就少几条，窗口外的相关记忆永远进不来），改为 topK×3 候选窗口 + 阈值过滤 + 时效衰减重排后截断；离线夹具上 Recall@5 0.80 → 1.00、Precision@5 0.32 → 0.40，返回条数仍严格 ≤ topK（`mvn test -Dtest=MemoryRecallStrategyEvalTest` 可复现）。
 
+9. MCP 工具接入：实现 streamable HTTP + JSON-RPC 客户端（initialize / tools/list / tools/call），启动时把远端工具动态注册进 `ToolRegistry`，复用既有 schema 校验、租户授权、`(runId, toolCallId)` 幂等与高风险审批；默认关闭，远端不可用时只告警不阻断启动，单 Server 工具数上限 50。
+
+10. query 入口治理：零宽字符清理、空白压缩、按 code point 限长，保证持久化 / embedding / prompt 三处使用同一份文本；规则化意图与关键词抽取零额外模型调用，向量召回为空时用关键词做字面兜底召回。
+
 ## 二、数字口径（面试必问）
 
 | 数字 | 诚实口径 |

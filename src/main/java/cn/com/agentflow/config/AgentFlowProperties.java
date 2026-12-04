@@ -44,6 +44,8 @@ public class AgentFlowProperties {
 
     private Tool tool = new Tool();
 
+    private Mcp mcp = new Mcp();
+
     private Approval approval = new Approval();
 
     private Telemetry telemetry = new Telemetry();
@@ -171,6 +173,8 @@ public class AgentFlowProperties {
         private Ratio tokenBudgetRatio = new Ratio();
         /** 长期记忆预检索：开跑前召回一次并注入 system prompt */
         private MemoryPreRetrieval memoryPreRetrieval = new MemoryPreRetrieval();
+        /** query 理解：归一化 + 规则化意图/关键词，不引入额外模型调用 */
+        private QueryUnderstandingConfig queryUnderstanding = new QueryUnderstandingConfig();
     }
 
     /**
@@ -204,6 +208,45 @@ public class AgentFlowProperties {
     public static class Tool {
         /** 同轮工具调用并行执行配置 */
         private Parallel parallel = new Parallel();
+    }
+
+    /**
+     * MCP（Model Context Protocol）远端工具接入。
+     * 默认关闭：关闭时不发起任何网络连接，本地 @Tool 扫描行为完全不变。
+     * 接入后远端工具与本地工具共用同一套执行链路（schema 校验 / 授权 / 幂等 / 审批）。
+     */
+    @Data
+    public static class Mcp {
+        private boolean enabled = false;
+        /** tools/list 与 tools/call 的默认超时 */
+        private long timeoutMs = 5000;
+        /** 单个 server 最多注册的工具数：防止远端一次返回上千个工具撑爆 prompt */
+        private int maxToolsPerServer = 50;
+        /** 远端工具默认风险等级：2=中风险（写操作），执行前仍需租户授权 */
+        private int defaultRiskLevel = 2;
+        private List<Server> servers = new ArrayList<>();
+    }
+
+    /** 单个 MCP Server：name 同时作为本地工具名前缀，避免与本地工具重名 */
+    @Data
+    public static class Server {
+        private String name;
+        /** MCP streamable HTTP 端点，如 http://localhost:7000/mcp */
+        private String url;
+        private String apiKey;
+        /** 覆盖全局超时；<=0 表示沿用 Mcp.timeoutMs */
+        private long timeoutMs = 0;
+        /** 覆盖全局风险等级；null 表示沿用 Mcp.defaultRiskLevel */
+        private Integer riskLevel;
+    }
+
+    /** query 理解：归一化 + 规则化意图/关键词，纯 CPU，不额外调用模型 */
+    @Data
+    public static class QueryUnderstandingConfig {
+        private boolean enabled = true;
+        /** 归一化后的 query 长度上限（按 code point 截断，避免切断代理对）；与 RunRequest 的校验上限对齐 */
+        private int maxChars = 8000;
+        private int maxKeywords = 8;
     }
 
     /** 有界并行：maxConcurrency 同时限制在途工具数，关闭后退回串行 */

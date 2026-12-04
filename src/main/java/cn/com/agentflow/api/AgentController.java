@@ -3,6 +3,7 @@ package cn.com.agentflow.api;
 import cn.com.agentflow.api.dto.RunRequest;
 import cn.com.agentflow.auth.TenantContext;
 import cn.com.agentflow.config.AgentFlowProperties;
+import cn.com.agentflow.query.QueryNormalizer;
 import cn.com.agentflow.run.RunService;
 import cn.com.agentflow.run.RunState;
 import cn.com.agentflow.stream.*;
@@ -39,9 +40,23 @@ public class AgentController {
         return Duration.ofMillis(props.getAgent().getMaxDurationMs()).plusSeconds(30);
     }
 
+    /**
+     * 入口归一化：去掉零宽/不可见字符、压缩空白、按上限按 code point 截断。
+     * 放在进入 RunService 之前，保证持久化、embedding、prompt 三处用的是同一份文本；
+     * 否则同一句话因排版不同会得到不同向量与不同 prompt 指纹，缓存和召回都不稳定。
+     */
+    private void normalizeQuery(RunRequest req) {
+        AgentFlowProperties.QueryUnderstandingConfig config = props.getAgent().getQueryUnderstanding();
+        if (req == null || !config.isEnabled()) {
+            return;
+        }
+        req.setQuery(QueryNormalizer.normalize(req.getQuery(), Math.max(32, config.getMaxChars())));
+    }
+
     /** 异步创建 run，立即返回 runId（长任务不占连接） */
     @PostMapping("/runs")
     public Mono<ApiResult<String>> create(@Valid @RequestBody RunRequest req) {
+        normalizeQuery(req);
         return TenantContext.current()
                 .flatMap(tenantId -> runService.create(tenantId, req)
                         .map(run -> ApiResult.ok(run.runId())));
@@ -51,6 +66,7 @@ public class AgentController {
     @PostMapping(value = "/runs/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<String>> stream(@Valid @RequestBody RunRequest req,
                                                 @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId) {
+        normalizeQuery(req);
         return TenantContext.current()
                 .flatMapMany(tenantId -> runService.create(tenantId, req)
                         .flatMapMany(run -> {

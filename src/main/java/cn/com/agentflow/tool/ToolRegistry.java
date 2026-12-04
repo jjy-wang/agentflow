@@ -151,6 +151,44 @@ public class ToolRegistry implements SmartInitializingSingleton {
         return Optional.ofNullable(tools.get(name));
     }
 
+    /**
+     * 动态注册工具（MCP 远端工具）。
+     * <p>复用同一份 ToolMeta 与 handler，因此 schema 校验、租户授权、幂等、审批、审计
+     * 全部自动继承，不需要为远端工具另开一条执行链路。
+     * <p>远端不可控：名称非法、缺描述、缺 schema、与本地工具重名一律跳过并告警，
+     * 绝不让一个坏掉的 MCP Server 影响本地工具和进程启动。
+     *
+     * @return 是否注册成功
+     */
+    public boolean registerDynamic(ToolMeta meta) {
+        if (meta == null || meta.name() == null || meta.name().isBlank()) {
+            log.warn("动态工具元数据为空，跳过");
+            return false;
+        }
+        if (!meta.name().matches("^[a-z][a-z0-9_]{2,63}$")) {
+            log.warn("动态工具名不合法，跳过: {}", meta.name());
+            return false;
+        }
+        if (meta.description() == null || meta.description().isBlank()) {
+            log.warn("动态工具缺少描述，跳过: {}", meta.name());
+            return false;
+        }
+        if (meta.schema() == null || !meta.schema().isObject()) {
+            log.warn("动态工具缺少 JSON Schema，跳过: {}", meta.name());
+            return false;
+        }
+        if (meta.handler() == null) {
+            log.warn("动态工具缺少执行句柄，跳过: {}", meta.name());
+            return false;
+        }
+        if (tools.putIfAbsent(meta.name(), meta) != null) {
+            log.warn("动态工具与已注册工具重名，跳过: {}", meta.name());
+            return false;
+        }
+        log.info("注册动态工具: {} risk={}", meta.name(), meta.riskLevel());
+        return true;
+    }
+
     /** 对外暴露给模型的工具定义（只含已授权工具） */
     public List<ToolDef> definitions(String tenantId) {
         Set<String> granted = grantedTools(tenantId);

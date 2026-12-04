@@ -11,8 +11,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -73,6 +75,67 @@ public class VectorMemory {
                             props.getMemory().getWeightLambda());
                 })
                 .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /**
+     * 关键词兜底召回：向量召回颗粒无收时，按内容包含匹配再捞一次。
+     * <p>为什么需要：阈值 0.75 是刻意偏保守的取舍，低于阈值的记忆一条都不返回；
+     * 当 query 很短、表述与历史记忆字面差异大时（如"华东那台出事的机器"），
+     * 向量可能全部低于阈值，此时字面匹配往往能把相关记忆捞回来。
+     * <p>只做字面匹配、不做分词，所以是兜底而非主路径；lexical 命中率直接作为相似度参与重排。
+     */
+    public Mono<List<MemoryItem>> keywordRecall(long tenantId, List<String> keywords, Integer topK) {
+        List<String> usable = keywords == null ? List.of()
+                : keywords.stream().filter(k -> k != null && !k.isBlank()).toList();
+        if (usable.isEmpty()) {
+            return Mono.just(List.of());
+        }
+        int limit = topK == null ? props.getMemory().getRecallTopK() : topK;
+        StringBuilder where = new StringBuilder();
+        for (int i = 0; i < usable.size(); i++) {
+            if (i > 0) {
+                where.append(" OR ");
+            }
+            where.append("content ILIKE ?");
+        }
+        String sql = "SELECT id, content, weight, "
+                + "EXTRACT(EPOCH FROM (now() - created_at)) / 86400.0 AS age_days "
+                + "FROM t_memory "
+                + "WHERE tenant_id = ? AND embedding IS NOT NULL AND (" + where + ") "
+                + "ORDER BY created_at DESC LIMIT ?";
+        List<Object> args = new ArrayList<>(usable.size() + 2);
+        args.add(tenantId);
+        usable.forEach(k -> args.add("%" + escapeLike(k) + "%"));
+        args.add(limit);
+        double lambda = props.getMemory().getWeightLambda();
+        return Mono.fromCallable(() -> {
+                    List<Map<String, Object>> rows = jdbc.query(sql, (rs, rowNum) -> {
+                        String content = rs.getString("content");
+                        if (content == null) {
+                            content = "";
+                        }
+                        long hits = usable.stream()
+                                .filter(k -> content.toLowerCase(Locale.ROOT)
+                                        .contains(k.toLowerCase(Locale.ROOT)))
+                                .count();
+                        Map<String, Object> row = new HashMap<>(5);
+                        row.put("id", rs.getLong("id"));
+                        row.put("content", content);
+                        row.put("weight", rs.getDouble("weight"));
+                        row.put("age_days", rs.getDouble("age_days"));
+                        // 字面命中率作为相似度：命中越多排得越前，再乘权重与时效衰减
+                        row.put("similarity", (double) hits / usable.size());
+                        return row;
+                    }, args.toArray());
+                    // 阈值传 0：字面命中本身就是召回依据，不再用向量阈值二次过滤
+                    return rankAndFilter(rows, limit, 0.0, lambda);
+                })
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /** LIKE 通配符转义：用户输入的 % 与 _ 必须当字面量处理，否则会成为全表匹配 */
+    private static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
     /**
