@@ -128,7 +128,7 @@ agentflow:
 3. `AgentRuntime` 按 mode 选择 `ReActLoop` 或 `PlanExecuteLoop`；每步经 `QuotaService.reserve`（本地预检 → Redis Lua 预扣）→ `ModelBulkhead` 信号量 → `LlmInvoker` 流式调用。
 4. 模型产出 `llm.delta` 逐 token 推入 `RunEventBus`；总线把每条业务事件双写 PG `t_run_event`（`(run_id, seq)` 唯一约束幂等，失败仅降级记日志），同时 `EventReplayStore` 追加到 Redis List（最近 500 条，TTL 30 分钟）作为热备。回放以 PG 为主：实例重启后窗口不丢失；Redis 短窗口仅在 PG 查询失败或无数据时兜底。保留期策略：`t_run_event` 随 run 全量保留，由运维定时任务按 `created_at` 清理（建议保留 7 天，与审计链留存周期对齐）；Redis 侧仍受 500 条 / 30 分钟限制。
 5. 模型返回工具调用时：`ToolExecutor` 做 Schema 校验 → 白名单 → 幂等检查（`(run_id, tool_call_id)` 唯一约束）→ 执行，高风险工具（如 `asset_delete`）挂起转 `WAITING_APPROVAL`。
-6. 工具结果以 `role=tool` 回灌进入下一步；`LoopGuard` 四道闸（最大步数 12、工具调用 8 次、墙钟 120s、重复指纹）任一触发即终止。
+6. 工具结果以 `role=tool` 回灌进入下一步；`LoopGuard` 五道闸（最大步数 12、工具调用 8 次、墙钟 120s、token 预算 32k、重复指纹）任一触发即终止。
 7. 响应结束 `QuotaService.settle` 按实际 token 结算退回多扣部分；状态机转 `SUCCEEDED` / `FAILED` / `CANCELED`，审计链追加一条带前序哈希的记录。
 8. 客户端断开触发 `doOnCancel` 级联取消：释放模型连接、信号量、配额预扣，run 转 `CANCELED`。
 

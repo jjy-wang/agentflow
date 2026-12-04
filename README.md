@@ -39,7 +39,7 @@ flowchart TB
         direction TB
         API[api<br/>AgentController · ApprovalController<br/>状态查询 / 取消]
         RUN[run<br/>状态机 · 60s 租约<br/>SKIP LOCKED 崩溃恢复]
-        AGENT[agent<br/>ReActLoop / PlanExecuteLoop<br/>LoopGuard 四道闸 · 有界并行]
+        AGENT[agent<br/>ReActLoop / PlanExecuteLoop<br/>LoopGuard 五道闸 · 有界并行]
         TOOL[tool<br/>Schema 校验 · 白名单<br/>runId + toolCallId 幂等]
         LLM[llm<br/>自研网关 · 路由 / 流式<br/>fallback 链 · 熔断半开]
         QUOTA[quota<br/>本地预检 + Redis Lua 令牌桶<br/>预扣-结算 · AIMD 舱壁]
@@ -237,6 +237,7 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 | `docs/RELEASE.md` | 灰度策略、回滚步骤、停机流程 |
 | `docs/RESUME.md` | 简历亮点：每条 bullet + 代码位置 + 验证命令 |
 | `docs/INTERVIEW.md` | 面试追问答题脚本：30 秒回答、代码证据、数字口径、不能吹的点 |
+| `docs/RESUME-PACK.md` | 简历改写素材包：事实白名单、bullet 池、JD 关键词映射、禁止表述 |
 
 ## 目录说明
 

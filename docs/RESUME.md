@@ -43,7 +43,7 @@ Java 17 / Spring Boot 3.2 / WebFlux / PostgreSQL + pgvector / Redis / RabbitMQ
 | 数字 | 诚实口径 |
 |---|---|
 | 5.59 runs/s | 单实例、本地 Docker、mock 模型，不是线上集群 |
-| P99 3.09s | 其中约 2.8s 是 mock 模型固定输出耗时，应用侧增量只有几十毫秒 |
+| P99 3.09s | 单请求下界约 3.03s（mock 模型固定输出耗时），应用侧增量约 60ms |
 | 81%→0% | 同一场景、同一机器、同一并发的前后对比，可复现 |
 | 209 用例 | `mvn test` 实测，不是"覆盖 90%"这类虚数 |
 
@@ -55,11 +55,11 @@ Java 17 / Spring Boot 3.2 / WebFlux / PostgreSQL + pgvector / Redis / RabbitMQ
 
 ## Bullet 1：Agent 运行时
 
-**简历表述**：实现 ReAct / Plan-Execute 双模式执行引擎，支持工具调用、token 预算裁剪、超长对话摘要压缩、pgvector 长期记忆召回、SSE 逐 token 流式输出与 `Last-Event-ID` 断线回放；用"最大步数 + 重复调用指纹 + 墙钟超时 + token 预算"四道闸防死循环。
+**简历表述**：实现 ReAct / Plan-Execute 双模式执行引擎，支持工具调用、token 预算裁剪、超长对话摘要压缩、pgvector 长期记忆召回、SSE 逐 token 流式输出与 `Last-Event-ID` 断线回放；用"最大步数 + 最大工具调用次数 + 墙钟超时 + token 预算 + 重复调用指纹"五道闸防死循环。
 
 **代码位置**：
 - 双模式引擎：`src/main/java/cn/com/agentflow/agent/ReActLoop.java`、`PlanExecuteLoop.java`
-- 四道闸：`agent/LoopGuard.java`（`RunLimits` 定义阈值：max-steps 12、max-tool-calls 8、墙钟 120s）
+- 五道闸：`agent/LoopGuard.java`（`RunLimits` 定义阈值：max-steps 12、max-tool-calls 8、墙钟 120s、token 预算 32k；重复指纹由 `checkRepeat` 单独判定）
 - 上下文预算与裁剪：`agent/ContextBuilder.java`、`ContextCompressor.java`（摘要限 500 token）
 - 记忆召回：`memory/VectorMemory.java`（pgvector HNSW、阈值 0.75、Top-K 5）、`memory/SessionMemory.java`
 - 断线回放：`stream/EventReplayStore.java`（PG 持久化窗口为主，Redis 500 条 / 30 分钟热备为辅）
@@ -276,12 +276,12 @@ docker stats af-app1   # 压测期堆内存稳定
 
 ## Bullet 5：可观测体系
 
-**简历表述**：定义 12 个核心指标（TTFT、token 消耗、步数分布、舱壁拒绝、背压丢帧等），启动期校验指标标签基数、禁止租户/会话 ID 入标签；配套 4 条 SLO 与 6 条告警 Runbook，压测报告给出容量拐点与实例数推导。
+**简历表述**：定义 12 个核心指标（TTFT、token 消耗、步数分布、舱壁拒绝、背压丢帧等），启动期校验指标标签基数、禁止租户/会话 ID 入标签；配套 5 条 SLO 与 5 条告警 Runbook，压测报告给出容量拐点与实例数推导。
 
 **代码位置**：
 - 指标出口：`metric/AgentMetrics.java`（`agent.ttft`、`agent.run.duration`、`llm.tokens.total`、`quota.rejected.total`、`tool.call.duration`、`backpressure.drop.total` 等）
 - 标签守卫：`metric/MetricGuard.java`（启动期校验，runId/tenantId 入标签直接拒绝）
-- SLO/告警：`docs/SLO.md`（4 条 SLO + 错误预算）、`docs/RUNBOOK.md`（6 条告警含定位命令）
+- SLO/告警：`docs/SLO.md`（5 条 SLO + 错误预算）、`docs/RUNBOOK.md`（5 条告警含定位命令）
 - 容量推导：`docs/BENCHMARK.md`（6 场景 + 拐点）、`docs/CAPACITY.md`（容量公式代入实测）
 
 **验证命令**：
@@ -315,6 +315,6 @@ docker exec af-rabbit rabbitmqctl list_queues -p /agentflow name messages consum
 
 | 可以写 | 必须实测后填写 |
 |---|---|
-| "四道闸"、"12 个指标"、"6 个压测场景"、"5 个工具"、"6 条告警" | "单实例 P95 = ___ ms"、"压测到 ___ 并发连接" |
+| "五道闸"、"12 个指标"、"6 个压测场景"、"5 个工具"、"5 条告警" | "单实例 P95 = ___ ms"、"压测到 ___ 并发连接" |
 
 不写"百万 QPS"、"提升 300%"（无 baseline）；连接数写"压测到 1 万连接"，不写"支持百万连接"。

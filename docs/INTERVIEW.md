@@ -20,7 +20,7 @@
 | 预检索注入（query → embedding → pgvector → 渲染进 system prompt） | `memory/MemoryRetrievalService.java` |
 | 上下文压缩（滑窗 + 摘要） | `agent/ContextCompressor.java`、`docs/adr/0004-滑窗与摘要压缩.md` |
 | 输出协议纠偏（结构化输出不合规回灌重试） | `agent/OutputProtocolGuard.java` |
-| 四道闸（重复调用 / 无进展 / 预算耗尽） | `agent/LoopGuard.java` |
+| 五道闸（步数 / 工具次数 / 墙钟 / token 预算 / 重复指纹） | `agent/LoopGuard.java` |
 | prompt 前缀稳定与指纹 | `prompts/PromptAssembler.java`、`prompts/PromptPrefixMeter.java` |
 
 **如果追问"那要你加改写，你怎么加"**
