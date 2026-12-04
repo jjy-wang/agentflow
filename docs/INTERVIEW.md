@@ -351,6 +351,158 @@ embedding 失败 → 无记忆继续跑；MCP 不可用 → 只告警不影响�
 | 配额扣错了怎么办？ | Saga 三种状态 + 对账任务补偿；预留超时自动释放 |
 | 流量涨 10 倍先做什么？ | 先看模型配额与 DB 连接，再看事件缓冲；不做无限扩容，先做限流与降级 |
 
+---
+
+# 第三部分：Agent / LLM 应用岗高频追问
+
+> Agent 岗和普通后端岗的差别：面试官不太问八股，主要追问"模型不可控，你怎么让它可控"。
+> 下面 20 题按面试出现频率排序，每题都能指到代码。
+
+## A. 基本认知
+
+**1. Agent 和 Workflow 的区别？你这个算 Agent 吗？**
+
+判断标准是"下一步做什么由谁决定"：Workflow 的路径是写死的，Agent 的下一步由模型在运行时决定。
+我们两种都支持：`mode=REACT` 由模型自主决定；`mode=PLAN_EXECUTE` 先生成计划、再按计划执行。
+**证据**：`agent/AgentRuntime.java` 按 mode 分发、`agent/PlanExecuteLoop.java`。
+
+**2. ReAct 的原理是什么？**
+
+Reason + Act 交替：模型先输出思考与工具调用，服务端执行工具把 Observation 回灌，再进入下一轮，直到模型直接给出最终答复。
+**证据**：`agent/ReActLoop.java`，每轮 `LLM → tool_calls → 执行 → 结果回灌`。
+
+**3. 为什么不用 LangChain4j / Spring AI？**
+
+编排层需要精确控制超时预算、挂起恢复、幂等和事件序号，框架的抽象会挡住这些细节；工具协议本身很薄（name + JSON Schema），自研成本可控。
+**证据**：`docs/adr/0002-自研LLM网关而非用SDK.md`。
+
+## B. 可控性（最高频）
+
+**4. Agent 跑飞/死循环怎么办？**
+
+五道闸，任一触发就正常收尾而不是无限跑：
+
+| 闸 | 阈值 | 代码 |
+|---|---|---|
+| 最大步数 | 12 | `LoopGuard` |
+| 最大工具调用数 | 8 | `LoopGuard` |
+| 墙钟总时长 | 120s（run 硬预算 300s） | `LoopGuard` + `AgentRuntime` |
+| token 预算 | 32k | `LoopGuard` |
+| 重复调用指纹 | 同工具 + 同参数出现 2 次 | `LoopGuard#checkRepeat` |
+
+指纹做了空白归一化，避免模型改个空格就绕过检测。
+
+**5. 模型输出的 JSON 格式不对怎么办？**
+
+`OutputProtocolGuard` 校验：有 tool_calls 时，每个 `arguments` 必须是合法 JSON 对象。
+不合规不让 run 失败，而是把"错误 + 协议说明"作为系统消息回灌，最多 **2 次**；超限才以 `PROTOCOL_INVALID` 失败。
+回灌重试走同一个 `loop()` 入口，**天然计入步数预算**，不会出现"无限重试"。
+
+**6. 模型编造工具参数怎么办？**
+
+服务端 JSON Schema 校验在 `ToolExecutor`，不合规直接返回 `TOOL_ARGS_INVALID` 让模型自纠，绝不带着脏参数执行。
+另外**租户 ID 不允许模型传入**，只能从 `RunContext` 取，防止伪造越权。
+
+**7. 高风险操作（删除/下线）怎么控制？**
+
+工具声明 riskLevel，ReActLoop 在执行前**整轮预判**，命中高风险就挂起（不是失败）：释放租约、写审批单、落 `state_json`；审批通过后从快照续跑，工具恰好执行一次。
+**证据**：`agent/ReActLoop.java`、`run/ApprovalService.java`、`tool/ToolExecutor.java`。
+
+**8. 怎么防 prompt injection？**
+
+三层：
+1. 入口规则检测（中英双语正则，HIGH/MEDIUM/LOW 分级，`guard/PromptInjectionGuard.java`）；
+2. 工具白名单 + 租户授权，注入成功也调不到越权工具；
+3. 工具结果回灌前脱敏（`audit/SensitiveMasker.java`）。
+
+**边界**：规则检测不是万能的，真正的兜底是最小权限。
+
+## C. 上下文与记忆
+
+**9. 上下文窗口怎么管理？超了怎么办？**
+
+token 预算按比例切分（system 0.10 / tools 0.15 / history 0.45 / output 0.30）；历史占比超过 90% 触发摘要压缩：早期历史压成一条摘要，**最近一轮原样保留**，保证 tool_call 与 tool_result 配对不被截断。
+**证据**：`agent/ContextCompressor.java`、`AgentFlowProperties.Agent#tokenBudgetRatio`。
+
+**10. prompt 怎么拼？为什么要管前缀稳定？**
+
+约定"最稳定 → 最易变"：固定角色说明 + 工具 schema（按 name 字典序）在前，记忆召回 / 计划 / 当前时间追加在后。
+指纹只覆盖稳定前缀，动态内容变化不会让指纹漂移，前缀缓存才能复用。
+**证据**：`prompts/PromptAssembler.java`、`PromptPrefixMeter.java`。
+
+**11. 记忆怎么写、怎么召回？**
+
+- 写：`memory_write` 工具，`content_hash` + `(tenant_id, content_hash)` 去重，重复内容不写入。
+- 召回：开跑前预检索注入一次，运行中模型也能调 `memory_recall`；阈值 0.75 过滤 + 时效衰减重排 + 候选窗口 topK×3 + 关键词兜底。
+- 冲突：注入时明确"与用户最新指令冲突，以最新指令为准"。
+
+**12. 记忆召回不准怎么评估？**
+
+离线夹具对比排序策略：Recall@5 0.80 → 1.00、Precision@5 0.32 → 0.40（`MemoryRecallStrategyEvalTest`）。
+**必须说清**：这是合成夹具上的策略差异，不是线上 A/B；线上召回率监控还没做。
+
+## D. 工具协议
+
+**13. Function Calling 是模型真的执行了工具吗？**
+
+不是。模型只输出 `{name, arguments}` 的结构化意图，真正执行在服务端。所以服务端必须自己校验参数、控权限、做幂等——这是很多人答错的地方。
+
+**14. MCP 和 Function Calling 有什么区别？**
+
+Function Calling 是**模型输出格式**；MCP 是**工具发现与调用的协议**（tools/list、tools/call）。
+我们把 MCP 当工具来源：远端工具转成 `ToolMeta` 注册进 `ToolRegistry`，执行仍走 `ToolExecutor`，所以治理能力全部继承。
+**边界**：只实现了 streamable HTTP，没有 stdio；默认关闭。
+
+**15. 工具超时/失败怎么处理？**
+
+单工具独立超时；失败结果作为 Observation 回灌让模型决策；同轮全部失败才判定失败。重试安全由 `(runId, toolCallId)` 幂等保证。
+
+## E. 长任务可靠性
+
+**16. Agent 要跑几分钟，用户断线了怎么办？**
+
+SSE 事件带单调递增 `seq`，重连带 `Last-Event-ID` 回放；慢消费者 `DROP_OLDEST` + `stream.lagged`，不阻塞生产端。
+
+**17. 服务重启，跑到一半的任务怎么办？**
+
+`state_json` 快照 + 租约；恢复任务用 `FOR UPDATE SKIP LOCKED` 抢过期 run，多实例不会抢同一条；审批挂起的批次也在快照里，恢复后精确补执行。
+
+## F. 效果评估（最容易被问倒）
+
+**18. 你怎么评估 Agent 的效果？**
+
+诚实答法：**没有端到端 eval**，这是当前最大短板。已有的只有：209 个用例、召回离线夹具、压测指标。
+如果要补，我会这么做：
+1. 从真实流量采样 200 条任务，人工标注"期望工具序列 + 最终答案要点"；
+2. 指标：任务成功率、工具选择正确率、平均步数、token 成本、P95 时延；
+3. 主观质量用 LLM-as-judge 打分，但要和人工标注对齐后再用；
+4. 每次改 prompt / 换模型跑回归，防止"改一个场景坏三个场景"。
+
+**为什么这个问题重要**：Agent 的迭代靠 eval，没有 eval 就只能凭感觉调 prompt。
+
+**19. 怎么降低 token 成本？**
+
+上下文压缩、工具结果截断（`tool-result-max-tokens`）、稳定前缀复用、fallback 到小模型、配额与限流。
+**雷区**：没有做过成本对比实验，别报"降本 X%"。
+
+**20. 为什么不做多 Agent 协作？**
+
+当前任务的工具边界清晰，单 Agent + 工具已经能覆盖；多 Agent 会引入状态同步、责任归属、成本翻倍和不可控性。
+真要做，形态是 supervisor 拆子任务 + 子任务隔离上下文 + 共享只读状态，而不是让 Agent 互相聊天。
+
+## Agent 岗一句话速查
+
+| 问题 | 答案关键词 |
+|---|---|
+| 怎么防跑飞 | 五道闸 + 重复指纹 + 结构化输出最多回灌 2 次 |
+| 怎么防幻觉参数 | 服务端 JSON Schema 校验，租户参数不接受模型传入 |
+| 怎么控高风险 | 风险分级 + 整轮预判 + 挂起审批 + 幂等恰好一次 |
+| 上下文超了 | 预算按比例切分 + 超 90% 摘要压缩 + 最近一轮不压 |
+| 记忆怎么用 | hash 去重写入 + 预检索注入 + 阈值/衰减/窗口/关键词兜底 |
+| 断线/重启 | seq + Last-Event-ID 回放；state_json + 租约 + SKIP LOCKED |
+| 怎么评估 | 承认没做端到端 eval，给出采样 + 指标 + LLM-as-judge 方案 |
+| MCP | 工具来源适配层，执行链路不变 |
+
 ## 面试红线（不要说的话）
 
 | 不要说 | 原因 |
@@ -359,6 +511,7 @@ embedding 失败 → 无记忆继续跑；MCP 不可用 → 只告警不影响�
 | "检索准确率提升 25%" | 只有离线夹具的相对差异，没有线上 A/B |
 | "MCP 生产验证过" | 只做了本地联调，默认还是关闭状态 |
 | "覆盖率 90%" | 只有 209 个用例，没有覆盖率结论就不要报 |
+| "Agent 任务成功率 95%" | 没有端到端 eval，只有压测和单测，报不出来 |
 | "用了 pgvector 所以比专用向量库快" | 没做过对比压测 |
 
 ## 一页速查
