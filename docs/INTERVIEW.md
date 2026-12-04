@@ -186,6 +186,171 @@ mvn test -Dtest=MemoryRecallStrategyEvalTest
 
 ---
 
+---
+
+# 第二部分：大厂高频八股 × 本项目证据
+
+> 八股不是背答案，是"能指到自己代码里哪一行"。每题都给了追问方向，答不上来时老实说边界，比硬编强。
+
+## 1. 数据库与索引
+
+**问：你这条 SQL 走什么索引？**
+
+| 查询 | 索引 | 文件 |
+|---|---|---|
+| 向量召回 `ORDER BY embedding <=> ?` | HNSW `m=16, ef_construction=64` | `V2__pgvector.sql` |
+| 按租户取记忆 | `t_memory(tenant_id, created_at DESC)` | 同上 |
+| 关键词兜底 `content ILIKE '%kw%'` | `pg_trgm` GIN 索引 | `V8__memory_keyword_index.sql` |
+| 抢过期任务 | `t_agent_run(state, lease_until)` + `FOR UPDATE SKIP LOCKED` | `V1__init_schema.sql`、`RunMapper.java` |
+
+**为什么关键词兜底一定要建索引**：`ILIKE '%x%'` 是前后模糊，B-Tree 完全用不上，没索引就是租户内全表扫。数据量一上来，"兜底路径"会变成慢查询，反过来拖垮主链路——这是我自己实现这个功能后立刻补索引的原因。
+
+**追问：HNSW 和 IVFFlat 怎么选？**
+HNSW 查询延迟低、召回高，但建索引慢、内存占用大；IVFFlat 建得快、省内存，但要先有数据训练，召回受 `probes` 影响。我们是"单租户记忆量不大、但要求低延迟"，选 HNSW。`m=16` 是默认起点：m 越大召回越高、内存越大。
+
+**追问：为什么迁移里不用 `CREATE INDEX CONCURRENTLY`？**
+Flyway 迁移在事务里跑，`CONCURRENTLY` 不能进事务；另外有 idle-in-transaction 连接时会被卡住。这条在 `V4__indexes.sql` 顶部有注释，属于踩过的坑。
+
+**追问：索引失效的常见情况？**
+左模糊 `%x`、列上套函数、隐式类型转换（`tenant_id::text = ?`）、区分度太低。
+
+## 2. 事务与一致性
+
+**问：你的 run 状态机怎么保证并发安全？为什么很少用 `@Transactional`？**
+
+状态迁移全部是**条件 UPDATE（CAS）**，例如：
+
+```sql
+UPDATE t_agent_run SET state='RUNNING' WHERE run_id=? AND state='PENDING'
+```
+
+影响行数为 1 才算抢到，为 0 说明别人已经推进过。这样不需要长事务，也不需要在应用层加锁。
+
+**为什么不用长事务**：一次 run 要几十秒到几分钟，中间夹着 LLM 调用；把 LLM 调用包在事务里会长时间占用数据库连接和行锁，连接池直接被打穿。我们的原则是"事务只包一条 CAS 语句"。
+
+**跨资源一致性（DB + Redis + MQ）怎么办？**
+不做分布式事务，用 **Saga + 对账补偿**：配额状态 `INIT → RESERVED → SETTLED / REFUNDED`，每一步都能从中间态继续；`QuotaReconciliationJob` 定期扫描悬挂记录补偿。代价是"最终一致"，不是强一致。
+
+**追问：CAS 之后进程崩了怎么办？**
+租约（lease_until）+ `RunRecoveryJob` 用 `FOR UPDATE SKIP LOCKED` 抢过期任务，多实例不会抢同一条。
+
+**雷区**：不要说"我们用了分布式事务/两阶段提交"，代码里没有。
+
+## 3. Redis
+
+**问：Redis 在你项目里承担什么角色？**
+
+| 用途 | 实现 | 关键点 |
+|---|---|---|
+| 配额令牌桶 | Lua 脚本原子预扣/退还 | 读-改-写必须原子，否则并发下超发 |
+| 幂等状态机 | Lua CAS | 重复请求返回 409 |
+| 事件缓冲/回放 | 按 runId 分桶，容量上限 | 慢消费者 `DROP_OLDEST` |
+| 租约轻量互斥 | SET NX + TTL | Redis 挂掉退化为 DB 租约，不阻塞主流程 |
+
+**问：缓存穿透、击穿、雪崩怎么处理？**
+
+- **穿透**：工具授权查询"查不到"也缓存空集合（Caffeine 60s），避免每次打库；这是 `ToolRegistry` 里真实实现的。
+- **击穿**：`cache/SingleFlight` 合并同一 key 的并发回源，只放一个请求打到下游。
+- **雪崩**：我们缓存的是授权/前缀这类小数据，TTL 固定 60s，没有做随机化——**这是边界，不要吹**；真要防，应该加 TTL 抖动。
+
+**追问：为什么用 Lua 而不是先 GET 再 SET？**
+两步之间可能被其他客户端插入，出现竞态；Redis 执行 Lua 是单线程原子的，等价于 CAS。
+
+**追问：热 key / 大 key？**
+事件缓冲按 runId 分桶、单 run 有上限，不会出现单 key 无限增长；热点在"模型配额 key"，按模型维度分散。
+
+**雷区**：项目用的是自研 Lua CAS，**不是 Redisson**，别说错。
+
+## 4. 消息队列
+
+**问：消息丢了怎么办？重复消费怎么办？**
+
+- 投递语义按**至少一次**设计，不做端到端 exactly-once。
+- 重复消费靠幂等：工具层 `(runId, toolCallId)`、报表任务 `report_task` 状态 + 唯一约束。
+- 失败进 DLQ：`report.exchange.dlx → report.queue.dlq`，由人工或补偿任务处理（`RabbitConfig`）。
+- 事件顺序不依赖 MQ：每个事件自带单调递增 `seq`，重连按 `Last-Event-ID` 回放。
+
+**追问：为什么用 RabbitMQ 不用 Kafka？**
+我们的消息是 run 维度的控制流（量不大、要求低延迟、需要 DLX 和路由），不是日志流；Kafka 的优势在吞吐和回溯，运维成本也更高。选型要和场景匹配。
+
+**雷区**：不要说"保证 exactly-once"；也不要说"用了事务消息"。
+
+## 5. 并发与线程模型
+
+**问：WebFlux 里混了 JDBC，阻塞怎么办？**
+
+所有阻塞调用（JDBC、文件读取）都切到 `Schedulers.boundedElastic()`，事件循环线程只做编排。代价是 boundedElastic 默认队列也会排队，所以同轮工具还要限并发（`maxConcurrency=4`），否则一次 20 个工具调用会把弹性线程池占满。
+
+**问：同轮多个工具调用怎么并行又不乱序？**
+`flatMap` + `maxConcurrency` 有界并行，结果按工具调用原始顺序回填消息，保证可复现。
+
+**问：并发计数怎么做的？**
+`RunContext` 里工具计数、事件序号用 `AtomicInteger/AtomicLong`；事件发射 `synchronized`，保证 seq 与发射顺序一致。
+
+**追问：WebFlux vs 虚拟线程？**
+见 Q8：核心负载是长连接与流式输出，背压和事件总线本来就要自己写，WebFlux 更顺手。
+
+**雷区**：不要说"全链路无阻塞"——JDBC 就是阻塞的，只是切了线程池。
+
+## 6. JVM 与性能
+
+**问：压测时 JVM 参数怎么设的？**
+`-Xmx512m`，验证小堆下不 OOM；这样可以说明内存占用是可控的，而不是靠堆大硬扛。
+
+**问：有没有看 GC？**
+没有采集 GC 日志，所以**不要报 GC 次数和 Pause 时间**。如果面试官追问，正确回答是："我只验证了不 OOM 和 P99，GC 指标没采，这是下一步要补的。"
+
+**问：大对象在哪？**
+`float[1024]` 的向量（约 4KB/条）、SSE 事件字符串、LLM 响应体。向量按需生成不缓存全量，事件有单条上限。
+
+**追问：OOM 怎么排查？**
+`jmap -dump` → MAT 看支配树；先分"内存泄漏"还是"流量突增"；再看是否有大 key/大结果集一次性加载。
+
+## 7. 多实例与扩展性
+
+**问：部署两个实例，怎么保证同一个 run 不被跑两次？**
+
+1. Redis 租约做轻量互斥（快速失败）；
+2. DB 租约 + 条件 UPDATE CAS 做最终裁决；
+3. 恢复任务 `FOR UPDATE SKIP LOCKED`，多实例不会抢同一条。
+
+**问：QPS 涨 10 倍，瓶颈在哪？**
+按顺序：模型配额（最先打满）→ 数据库连接池 → 事件总线内存 → 弹性线程池。对应的扩容手段：加模型 key/提高 TPM、连接池与只读库、事件落盘/缩短回放窗口、工具并发与线程池调优。
+
+**问：降级策略？**
+embedding 失败 → 无记忆继续跑；MCP 不可用 → 只告警不影响启动；模型失败 → fallback 链 + 熔断半开；事件积压 → `DROP_OLDEST` + 回放兜底。
+
+**雷区**：没有多活/多机房实测，别说"高可用多活"。
+
+## 8. Spring 相关
+
+**问：为什么工具扫描用 `SmartInitializingSingleton` 而不是 `@PostConstruct`？**
+构造期扫描会触发容器实例化全部 `@Component`，和 `AgentRuntime → ReActLoop → ToolRegistry` 形成构造器循环依赖，应用起不来。推迟到单例全部创建完再扫描，日志里注释写得清清楚楚。
+
+**问：遇到过什么装配问题？**
+真实事故：`GenAiTelemetry` 有两个构造器但都没标 `@Autowired`，Spring 去找无参构造器，抛 `No default constructor found`，应用完全起不来——而当时 207 个单测全绿。补了 `ApplicationContextRunner` 装配测试做回归。
+
+**问：`@Order` 能保证 `afterSingletonsInstantiated` 的顺序吗？**
+**不能**。它按 bean 定义顺序回调，`@Order` 不参与这个排序。所以 MCP 注册器不依赖顺序，靠 ConcurrentHashMap + `putIfAbsent` + 名称前缀保证安全。
+
+**问：AOP 代理对注解扫描有什么影响？**
+`ctx.getBeansWithAnnotation()` 拿到的是代理对象，方法注解要看目标类，所以用 `AopUtils.getTargetClass(bean)`。
+
+## 9. 项目深挖 10 问（照着准备）
+
+| 问题 | 一句话答法 |
+|---|---|
+| 为什么自研 LLM 网关，不用 SDK？ | 要统一做路由、fallback、熔断、配额、埋点；SDK 各写各的，治理无法收口（ADR-0002） |
+| 为什么不用 LangChain4j / Spring AI？ | 编排需要精确控制超时、挂起、幂等和事件序号，框架抽象会挡住这些；工具协议本身很薄 |
+| 为什么选 pgvector 不选 Milvus？ | 记忆量小、要事务一致性和运维简单；数据量或 QPS 上来再换（ADR-0006） |
+| 一次慢 run 怎么定位？ | `runId` 串 OTel trace：`invoke_agent → chat → execute_tool`，看哪段 span 最长，再看 step 表与 tool_invocation |
+| 灰度怎么做的？ | 模型金丝雀按权重切流，不改变 fallback 顺序（`agentflow.llm.canary`） |
+| 怎么防 prompt 注入？ | `PromptInjectionGuard` + 工具白名单 + 租户参数不接受模型传入 |
+| 怎么保证工具参数正确？ | JSON Schema 校验在 `ToolExecutor`，不合规直接返回 `TOOL_ARGS_INVALID`，不执行 |
+| 多租户怎么隔离？ | 租户来自 API Key，不接受工具参数伪造；所有查询带 `tenant_id`；工具按租户授权 |
+| 配额扣错了怎么办？ | Saga 三种状态 + 对账任务补偿；预留超时自动释放 |
+| 流量涨 10 倍先做什么？ | 先看模型配额与 DB 连接，再看事件缓冲；不做无限扩容，先做限流与降级 |
+
 ## 面试红线（不要说的话）
 
 | 不要说 | 原因 |
