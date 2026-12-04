@@ -50,7 +50,7 @@ public class VectorMemory {
                 .then();
     }
 
-    /** 召回：先按余弦距离取 topK 候选，再按相似度阈值过滤、按时效衰减重排 */
+    /** 召回：先按余弦距离取 topK×candidateMultiplier 个候选，再按相似度阈值过滤、时效衰减重排、截断到 topK */
     public Mono<List<MemoryItem>> recall(long tenantId, float[] queryEmbedding, Integer topK) {
         if (queryEmbedding == null || queryEmbedding.length == 0) {
             return Mono.just(List.of());
