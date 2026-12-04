@@ -77,13 +77,15 @@ jobs:
           LLM_MOCK_BASE_URL: http://localhost:9000
 
       - name: 安装 k6
+        # 不走 k6 官方 apt 源：新 runner 镜像上该源 GPG 校验失败（NO_PUBKEY），
+        # 直接用官方 release 二进制，避免 CI 因基础设施漂移长期变红。
         run: |
-          sudo gpg -k
-          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
-            --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
-          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | \
-            sudo tee /etc/apt/sources.list.d/k6.list
-          sudo apt-get update && sudo apt-get install -y k6
+          K6_VERSION=v0.54.0
+          curl -sSLo /tmp/k6.tgz \
+            "https://github.com/grafana/k6/releases/download/${K6_VERSION}/k6-${K6_VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/k6.tgz -C /tmp
+          sudo mv "/tmp/k6-${K6_VERSION}-linux-amd64/k6" /usr/local/bin/k6
+          k6 version
 
       - name: k6 baseline 冒烟（缩时版）
         run: k6 run --vus 10 --duration 30s loadtest/baseline.js
