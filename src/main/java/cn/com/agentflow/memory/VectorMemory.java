@@ -110,10 +110,9 @@ public class VectorMemory {
         double lambda = props.getMemory().getWeightLambda();
         return Mono.fromCallable(() -> {
                     List<Map<String, Object>> rows = jdbc.query(sql, (rs, rowNum) -> {
-                        String content = rs.getString("content");
-                        if (content == null) {
-                            content = "";
-                        }
+                        // 必须是一次赋值的 final 变量：下面内层 lambda 要捕获它
+                        String raw = rs.getString("content");
+                        final String content = raw == null ? "" : raw;
                         long hits = usable.stream()
                                 .filter(k -> content.toLowerCase(Locale.ROOT)
                                         .contains(k.toLowerCase(Locale.ROOT)))
