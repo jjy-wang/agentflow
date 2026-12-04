@@ -10,7 +10,7 @@
 
 | 实测指标 | 数值 |
 |---|---|
-| 单元 + 集成测试 | **208 个全绿**（Testcontainers 拉起真实 PostgreSQL / Redis / RabbitMQ） |
+| 单元 + 集成测试 | **209 个全绿**（Testcontainers 拉起真实 PostgreSQL / Redis / RabbitMQ） |
 | 限流雪崩修复 | 同场景失败率 **81% → 0%**（20 并发 × 10 轮，200/200 成功） |
 | 单实例吞吐 | **5.59 runs/s**，P50 / P95 / P99 = 3045 / 3076 / 3091 ms |
 | 资源占用 | 堆上限 **512 MB**，压测期间 0 OOM、0 ERROR |
@@ -194,6 +194,27 @@ k6 run loadtest/soak.js              # 浸泡 30 分钟
 
 压测铁律：预热 60s、同场景 3 次取中位数、只记 P50/P95/P99、同步记录服务端指标。结果填入 `docs/BENCHMARK.md`，容量推导见 `docs/CAPACITY.md`。
 
+## 面试问答
+
+[`docs/INTERVIEW.md`](docs/INTERVIEW.md) 是面这个项目前必须过一遍的答题脚本：每个问题都给了
+「30 秒回答 + 代码位置 + 复现命令 + 边界在哪」，并且明确列出了**不能吹的点**。
+
+几个高频问题的短答案：
+
+| 会被问到 | 一句话回答 | 数字 |
+|---|---|---|
+| query 理解 / 要不要改写 | 不做改写（多一次模型调用，P99 +0.8~1.2s），做归一化、预检索注入、上下文压缩、输出纠偏 | 无 |
+| 检索优化提升了多少 | 候选窗口从 `topK` 放大到 `topK×3`，过滤重排后再截断：阈值过滤不再吃掉召回名额 | **Recall@5 0.80 → 1.00，Precision@5 0.32 → 0.40**（离线夹具，非线上 A/B） |
+| 支持 MCP 吗 | 未接入。工具治理层（schema 校验 / 租户授权 / 幂等 / 审批 / 审计）已就绪，MCP 只作为适配层 | 无 |
+| 高并发怎么不雪崩 | 令牌桶"只扣不退"是真 bug，补 refund + 配额 Saga 对账 | 失败率 **81% → 0%** |
+| 工具会不会重复执行 | 请求级 `Idempotency-Key` + 执行级 `(runId, toolCallId)` 双层幂等 | 重复提交 **409** |
+
+检索评估可以直接跑：
+
+```bash
+mvn test -Dtest=MemoryRecallStrategyEvalTest
+```
+
 ## 文档索引
 
 | 文档 | 内容 |
@@ -210,6 +231,7 @@ k6 run loadtest/soak.js              # 浸泡 30 分钟
 | `docs/MIGRATION.md` | expand-only 规范、并发索引、回滚方式 |
 | `docs/RELEASE.md` | 灰度策略、回滚步骤、停机流程 |
 | `docs/RESUME.md` | 简历亮点：每条 bullet + 代码位置 + 验证命令 |
+| `docs/INTERVIEW.md` | 面试追问答题脚本：30 秒回答、代码证据、数字口径、不能吹的点 |
 
 ## 目录说明
 

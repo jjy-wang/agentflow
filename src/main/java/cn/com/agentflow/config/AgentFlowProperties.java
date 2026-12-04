@@ -285,6 +285,12 @@ public class AgentFlowProperties {
         private double recallThreshold = 0.75;
         /** 时效衰减系数：score = similarity * weight * exp(-lambda * 天数) */
         private double weightLambda = 0.01;
+        /**
+         * 候选窗口放大倍数。SQL 只按余弦距离排序，若窗口就等于 topK，
+         * 阈值过滤会直接吃掉召回名额（窗口内被过滤掉几条就少几条），
+         * 加权重排也无法把窗口外的相关记忆拉回来。放大窗口再过滤重排，最后截断到 topK。
+         */
+        private int candidateMultiplier = 3;
         /** 向量维度，与 DDL 中 vector(1024) 对齐 */
         private int embeddingDim = 1024;
         /** embedding 服务接入（OpenAI 兼容 /v1/embeddings）；缺省指向 mock-llm */

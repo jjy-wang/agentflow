@@ -56,6 +56,7 @@ public class VectorMemory {
             return Mono.just(List.of());
         }
         int limit = topK == null ? props.getMemory().getRecallTopK() : topK;
+        int window = Math.max(limit, limit * Math.max(1, props.getMemory().getCandidateMultiplier()));
         String vector = toVectorLiteral(queryEmbedding);
         return Mono.fromCallable(() -> {
                     List<Map<String, Object>> rows = jdbc.queryForList(
@@ -66,25 +67,39 @@ public class VectorMemory {
                                     + "WHERE tenant_id = ? AND embedding IS NOT NULL "
                                     + "ORDER BY embedding <=> ?::vector "
                                     + "LIMIT ?",
-                            vector, tenantId, vector, limit);
-                    double threshold = props.getMemory().getRecallThreshold();
-                    double lambda = props.getMemory().getWeightLambda();
-                    List<MemoryItem> items = new ArrayList<>(rows.size());
-                    for (Map<String, Object> row : rows) {
-                        double similarity = ((Number) row.get("similarity")).doubleValue();
-                        if (similarity < threshold) {
-                            continue;
-                        }
-                        double weight = ((Number) row.get("weight")).doubleValue();
-                        double ageDays = ((Number) row.get("age_days")).doubleValue();
-                        double score = similarity * weight * Math.exp(-lambda * ageDays);
-                        items.add(new MemoryItem(((Number) row.get("id")).longValue(),
-                                (String) row.get("content"), similarity, score));
-                    }
-                    items.sort(Comparator.comparingDouble(MemoryItem::score).reversed());
-                    return items;
+                            vector, tenantId, vector, window);
+                    return rankAndFilter(rows, limit,
+                            props.getMemory().getRecallThreshold(),
+                            props.getMemory().getWeightLambda());
                 })
                 .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /**
+     * 候选集 -> 最终召回：阈值过滤 -> 时效衰减加权重排 -> 截断 topK。
+     * 抽成静态方法便于离线评估夹具直接比对排序策略，不依赖数据库。
+     *
+     * @param rows      SQL 已按余弦距离升序返回的候选行
+     * @param limit     最终返回条数
+     * @param threshold 余弦相似度下限，低于该值直接丢弃
+     * @param lambda    时效衰减系数
+     */
+    static List<MemoryItem> rankAndFilter(List<Map<String, Object>> rows, int limit,
+                                          double threshold, double lambda) {
+        List<MemoryItem> items = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            double similarity = ((Number) row.get("similarity")).doubleValue();
+            if (similarity < threshold) {
+                continue;
+            }
+            double weight = ((Number) row.get("weight")).doubleValue();
+            double ageDays = ((Number) row.get("age_days")).doubleValue();
+            double score = similarity * weight * Math.exp(-lambda * ageDays);
+            items.add(new MemoryItem(((Number) row.get("id")).longValue(),
+                    (String) row.get("content"), similarity, score));
+        }
+        items.sort(Comparator.comparingDouble(MemoryItem::score).reversed());
+        return items.size() > limit ? new ArrayList<>(items.subList(0, limit)) : items;
     }
 
     /** float[] 转 pgvector 字面量：[0.1,0.2,...] */

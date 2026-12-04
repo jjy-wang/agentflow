@@ -30,7 +30,9 @@ Java 17 / Spring Boot 3.2 / WebFlux / PostgreSQL + pgvector / Redis / RabbitMQ
 
 6. 可观测性：按 OpenTelemetry GenAI 语义约定落地 `invoke_agent → chat → execute_tool` 三级 span，异步链路用显式 parent context 而非 ThreadLocal，跨线程仍能正确成链。
 
-7. 工程质量：208 个用例全绿，Testcontainers 拉起真实 PG/Redis/RabbitMQ 做集成测试；补 `ApplicationContextRunner` 装配测试，修复了"207 个单测全绿但应用起不来"的双构造器注入问题。
+7. 工程质量：209 个用例全绿，Testcontainers 拉起真实 PG/Redis/RabbitMQ 做集成测试；补 `ApplicationContextRunner` 装配测试，修复了"207 个单测全绿但应用起不来"的双构造器注入问题。
+
+8. 检索召回优化：发现"候选窗口 = topK"与相似度阈值过滤叠加会吃掉召回名额（窗口内被过滤几条就少几条，窗口外的相关记忆永远进不来），改为 topK×3 候选窗口 + 阈值过滤 + 时效衰减重排后截断；离线夹具上 Recall@5 0.80 → 1.00、Precision@5 0.32 → 0.40，返回条数仍严格 ≤ topK（`mvn test -Dtest=MemoryRecallStrategyEvalTest` 可复现）。
 
 ## 二、数字口径（面试必问）
 
@@ -39,7 +41,7 @@ Java 17 / Spring Boot 3.2 / WebFlux / PostgreSQL + pgvector / Redis / RabbitMQ
 | 5.59 runs/s | 单实例、本地 Docker、mock 模型，不是线上集群 |
 | P99 3.09s | 其中约 2.8s 是 mock 模型固定输出耗时，应用侧增量只有几十毫秒 |
 | 81%→0% | 同一场景、同一机器、同一并发的前后对比，可复现 |
-| 208 用例 | `mvn test` 实测，不是"覆盖 90%"这类虚数 |
+| 209 用例 | `mvn test` 实测，不是"覆盖 90%"这类虚数 |
 
 **不要写**："支撑百万 QPS""微服务集群""高可用多活"——没有实测支撑，一问就露。
 

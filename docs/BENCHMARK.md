@@ -40,7 +40,7 @@ mvn -B -Djacoco.skip=true -Dapi.version=1.44 test
 
 | 指标 | 数值 |
 |---|---|
-| 总用例 | 208 |
+| 总用例 | 209 |
 | 失败 | 0 |
 | 错误 | 0 |
 | 跳过 | 0 |
@@ -65,7 +65,7 @@ mvn -B -Djacoco.skip=true -Dapi.version=1.44 test
 
 主链路 134 条事件构成：`run.started`×1、`step.started`×2、`tool.call`×1、`tool.result`×1、`llm.delta`×128、`run.succeeded`×1。
 
-启动自检：本轮首次启动暴露 `GenAiTelemetry` 双构造器未标注 `@Autowired`，Spring 退化为查找无参构造器，抛 `No default constructor found` 导致**应用完全无法启动**，而当时 207 个单测全绿。已修复，并补 1 个 `ApplicationContextRunner` 装配测试（总用例 208）作为回归保护——这类问题只有容器真的装配一次才会暴露。
+启动自检：本轮首次启动暴露 `GenAiTelemetry` 双构造器未标注 `@Autowired`，Spring 退化为查找无参构造器，抛 `No default constructor found` 导致**应用完全无法启动**，而当时 207 个单测全绿。已修复，并补 1 个 `ApplicationContextRunner` 装配测试（当时总用例 208，后续新增召回评估用例后为 209）作为回归保护——这类问题只有容器真的装配一次才会暴露。
 
 ## 4. 压测结果（简化压测，非 k6）
 
