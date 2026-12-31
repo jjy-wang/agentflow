@@ -146,7 +146,7 @@ agentflow/
 └── main.py           # uvicorn 入口
 tests/                # 59 个离线用例 + PG/Redis 集成用例
 scripts/              # bench.py（压测）、eval_recall.py（召回评测）
-docs/                 # AGENT.md（设计）、RESUME.md / RESUME-PACK.md（简历素材）
+docs/                 # AGENT.md（设计）、INTERVIEW.md（面试口径）、RESUME.md / RESUME-PACK.md（简历素材）
 ```
 
 ## 边界（面试如实说）
