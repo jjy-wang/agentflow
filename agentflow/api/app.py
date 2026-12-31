@@ -323,6 +323,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/agent/runs/{run_id}/approval")
     async def run_approval(run_id: str, request: Request, tenant: int = Depends(tenant_of)) -> dict:
         ctx = ctx_of(request)
+        try:
+            run = await ctx.runtime.get(run_id)
+        except RunNotFound as exc:
+            raise HTTPException(status_code=404, detail="run 不存在") from exc
+        # 先校验归属再看审批单：跨租户一律 404，不泄漏"这个 run 是否存在审批"
+        if run.tenant_id != tenant:
+            raise HTTPException(status_code=404, detail="run 不存在")
         record = await ctx.approvals.store.get_by_run(run_id)
         if record is None:
             raise HTTPException(status_code=404, detail="该 run 没有审批单")

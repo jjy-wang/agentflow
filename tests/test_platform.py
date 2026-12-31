@@ -146,6 +146,28 @@ def test_cancel_endpoint_rejects_finished_run(client):
     assert body["cancel"] == "NOT_CANCELABLE"
 
 
+# ---------------- 跨租户越权 ----------------
+
+def test_cross_tenant_access_is_404():
+    reset_demo_data()
+    app = create_app(Settings(store="local", redis_url=None,
+                              api_keys="key-a:1,key-b:2"))
+    with TestClient(app) as test_client:
+        created = test_client.post("/v1/agent/runs", json={"query": "帮我删除 asset-001"},
+                                   headers={"X-Api-Key": "key-a"}).json()
+        run_id = created["run_id"]
+        other = {"X-Api-Key": "key-b"}
+
+        assert test_client.get(f"/v1/agent/runs/{run_id}", headers=other).status_code == 404
+        assert test_client.get(f"/v1/agent/runs/{run_id}/events",
+                               headers=other).status_code == 404
+        assert test_client.get(f"/v1/agent/runs/{run_id}/approval",
+                               headers=other).status_code == 404
+        assert test_client.post(f"/v1/agent/runs/{run_id}/cancel",
+                                headers=other).status_code == 404
+    reset_demo_data()
+
+
 # ---------------- 审批超时收敛 ----------------
 
 async def test_approval_timeout_is_reconciled():
