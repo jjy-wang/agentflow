@@ -22,7 +22,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 **备选（投后端岗或需要补充工程能力时替换第 4 条）**
 
 5. 工具执行层实现有界并发（信号量 4）与 `(run_id, tool_call_id)` 幂等：`tool.call` 按原始顺序先发、`tool.result` 按完成顺序回推、回灌上下文按原始顺序排列，单工具失败降级为可回灌结果而非整轮失败。
-6. 将 Spring Boot 版运行时重构为 Python + LangGraph：用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，保留五道闸、协议自愈、审批与回放四项能力，主代码 9,054 行 → 2,849 行，73 个离线用例覆盖关键路径。
+6. 将 Spring Boot 版运行时重构为 Python + LangGraph：用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，保留五道闸、协议自愈、审批与回放四项能力，73 个离线用例覆盖关键路径。
 
 ---
 
@@ -310,7 +310,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 ### 9.1 怎么讲
 
-> 这个项目最早是 Spring Boot 版，9,054 行主代码、149 个文件。后来我重构成 Python + LangGraph，主代码 2,849 行、35 个文件，同时保留了五道闸、协议自愈、审批挂起、事件回放四项能力。
+> 这个项目最早是 Spring Boot 版：自研状态机、租约与恢复任务、两套存储实现都是手写的。后来我重构成 Python + LangGraph，主代码 2,849 行、35 个文件，同时保留了五道闸、协议自愈、审批挂起、事件回放四项能力。
 >
 > 行数下降主要是因为三件事被框架接管了：状态机与恢复任务换成 checkpointer、循环换成图的边、消息与模型调用换成 LangChain 的消息抽象。自研的部分反而更聚焦在业务语义上：闸门规则、协议守卫话术、审批幂等、事件回放策略。
 >
@@ -322,7 +322,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 |---|---|
 | 为什么不留 Java 版？ | 个人项目，维护两套成本高；简历要讲的是"能选对抽象"，不是"会写两种语言"。 |
 | LangGraph 会不会太重？ | 单纯 ReAct 确实可以直接用 `create_react_agent`；我需要 interrupt + checkpoint + 自定义守卫，才自己搭图。 |
-| 如果不用 LangGraph 你也能做吗？ | 能，Java 版就是自研的：自研状态机 + 租约 + 恢复任务 + 幂等表。但那是 3 倍代码量。 |
+| 如果不用 LangGraph 你也能做吗？ | 能，Java 版就是自研的：自研状态机 + 租约 + 恢复任务 + 幂等表。但代码量会翻几倍。 |
 
 ---
 
@@ -334,7 +334,6 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 | 164.68 runs/s | 单进程、local 存储、mock 模型，20 并发 × 5 轮 | "线上吞吐" |
 | P50/P95/P99 = 106.6/161.1/163.1 ms | 同上，测的是编排开销（图执行 + 工具 + 事件写入） | "端到端延迟" |
 | Recall@5 0.50→1.00 | 离线夹具 10×10 的策略对比 | "线上召回率提升" |
-| 9,054 → 2,849 行 | Java 版 → Python 版主代码行数 | "代码质量提升 X 倍" |
 | 挂起期间工具调用 0 次 | 单测断言事件里没有 `tool.call` | — |
 | approve 后 `deleted` 0→1 | 单测断言答案里 `deleted: 1`、`idempotent: false` | — |
 
