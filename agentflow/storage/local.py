@@ -146,6 +146,30 @@ class LocalApprovalStore:
             row["decided_at"] = utcnow()
             return True
 
+    async def expire(self, approval_id: str) -> bool:
+        async with self._lock:
+            row = self._rows.get(approval_id)
+            if not row or row["status"] != "PENDING":
+                return False
+            row["status"] = "EXPIRED"
+            row["decided_at"] = utcnow()
+            return True
+
+    async def list_expired(self, timeout_minutes: int, limit: int = 50) -> list[ApprovalRecord]:
+        now = utcnow()
+        expired = []
+        for row in self._rows.values():
+            if row["status"] != "PENDING":
+                continue
+            created = row["created_at"]
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if (now - created).total_seconds() >= timeout_minutes * 60:
+                expired.append(ApprovalRecord(**row))
+            if len(expired) >= limit:
+                break
+        return expired
+
     async def list_pending(self, tenant_id: int) -> list[ApprovalRecord]:
         pending = []
         for row in self._rows.values():

@@ -38,6 +38,8 @@ class AgentState(TypedDict, total=False):
     step: int
     tool_calls: int
     tokens: int
+    prompt_tokens: int
+    completion_tokens: int
     started_at: float
     paused_total: float
     last_fingerprint: str | None
@@ -63,6 +65,7 @@ class GraphDeps:
     approvals: Any
     memory: MemoryService
     checkpointer: Any
+    metrics: Any = None
 
 
 def _limits(settings: Settings) -> GuardLimits:
@@ -90,8 +93,12 @@ def _deserialize(raw: list[dict]) -> list[ToolCall]:
 
 
 async def _call_model(deps: GraphDeps, run_id: str, messages: list, step: int,
-                      timeout_s: float) -> tuple[Any, int]:
-    """流式调用模型：逐段发 llm.delta，返回聚合后的消息与估算 token。"""
+                      timeout_s: float) -> tuple[Any, int, int]:
+    """流式调用模型：逐段发 llm.delta，返回 (聚合消息, prompt tokens, completion tokens)。
+
+    token 口径优先用供应商返回的 usage_metadata，缺失时才按字符估算——
+    估算值只用来自证"没有超预算"，不能当成账单依据。
+    """
     started = time.perf_counter()
     first_token_ms: int | None = None
     aggregate = None
@@ -105,16 +112,35 @@ async def _call_model(deps: GraphDeps, run_id: str, messages: list, step: int,
             aggregate = chunk if aggregate is None else aggregate + chunk
     if aggregate is None:
         aggregate = await deps.model.ainvoke(messages)
-    usage = estimate_tokens(aggregate.content if isinstance(aggregate.content, str) else "")
+
+    prompt_tokens = sum(estimate_tokens(m.content if isinstance(m.content, str) else str(m.content))
+                        for m in messages)
+    completion_tokens = estimate_tokens(
+        aggregate.content if isinstance(aggregate.content, str) else "")
     for call in getattr(aggregate, "tool_calls", []) or []:
-        usage += estimate_tokens(str(call.get("args")))
+        completion_tokens += estimate_tokens(str(call.get("args")))
+
+    usage_meta = getattr(aggregate, "usage_metadata", None) or {}
+    if usage_meta.get("input_tokens") is not None:
+        prompt_tokens = int(usage_meta["input_tokens"])
+        completion_tokens = int(usage_meta.get("output_tokens") or 0)
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    if deps.metrics is not None:
+        if first_token_ms is not None:
+            deps.metrics.observe("agentflow_llm_ttft_seconds", first_token_ms / 1000.0)
+        deps.metrics.inc("agentflow_llm_tokens_total", {"kind": "prompt"}, prompt_tokens)
+        deps.metrics.inc("agentflow_llm_tokens_total", {"kind": "completion"}, completion_tokens)
+
     await deps.bus.emit(run_id, "llm.completed", {
         "step": step,
         "ttftMs": first_token_ms,
-        "durationMs": int((time.perf_counter() - started) * 1000),
-        "tokens": usage,
+        "durationMs": duration_ms,
+        "promptTokens": prompt_tokens,
+        "completionTokens": completion_tokens,
+        "tokens": prompt_tokens + completion_tokens,
     })
-    return aggregate, usage
+    return aggregate, prompt_tokens, completion_tokens
 
 
 def build_graph(deps: GraphDeps):
@@ -159,13 +185,21 @@ def build_graph(deps: GraphDeps):
             await deps.bus.emit(run_id, "context.compressed", {"step": step, "dropped": dropped})
 
         try:
-            message, usage = await _call_model(deps, run_id, history, step, settings.step_timeout_s)
+            message, prompt_used, completion_used = await _call_model(
+                deps, run_id, history, step, settings.step_timeout_s)
         except (asyncio.TimeoutError, TimeoutError):
             return {"step": step,
                     "terminate_reason": f"单步超时（{settings.step_timeout_s:.0f}s）",
                     "error_code": "STEP_TIMEOUT"}
 
+        usage = prompt_used + completion_used
         tokens = int(state.get("tokens") or 0) + usage
+        token_state = {
+            "prompt_tokens": int(state.get("prompt_tokens") or 0) + prompt_used,
+            "completion_tokens": int(state.get("completion_tokens") or 0) + completion_used,
+        }
+        if deps.metrics is not None:
+            deps.metrics.inc("agentflow_steps_total")
         parsed = parse_output(message)
 
         if parsed.error:
@@ -173,7 +207,8 @@ def build_graph(deps: GraphDeps):
             if retries >= settings.protocol_retries:
                 await deps.bus.emit(run_id, "protocol.invalid", {
                     "step": step, "retries": retries, "error": parsed.error})
-                return {"step": step, "tokens": tokens, "protocol_error": parsed.error,
+                return {"step": step, "tokens": tokens, **token_state,
+                        "protocol_error": parsed.error,
                         "terminate_reason": f"输出协议连续 {retries + 1} 次违规",
                         "error_code": "PROTOCOL_INVALID"}
             await deps.bus.emit(run_id, "step.started", {
@@ -181,7 +216,7 @@ def build_graph(deps: GraphDeps):
                 "error": parsed.error,
             })
             return {
-                "step": step, "tokens": tokens, "protocol_retries": retries + 1,
+                "step": step, "tokens": tokens, **token_state, "protocol_retries": retries + 1,
                 "protocol_error": parsed.error,
                 # 违规输出只以纯文本留档，不落 tool_calls，避免上下文配对污染
                 "messages": [AIMessage(content=parsed.text or ""),
@@ -202,15 +237,15 @@ def build_graph(deps: GraphDeps):
                 repeat_count=repeat_count,
             ), limits)
             if decision.terminate:
-                return {"step": step, "tokens": tokens, "messages": [message],
+                return {"step": step, "tokens": tokens, **token_state, "messages": [message],
                         "terminate_reason": decision.reason, "error_code": decision.code}
             return {
-                "step": step, "tokens": tokens, "messages": [message],
+                "step": step, "tokens": tokens, **token_state, "messages": [message],
                 "pending": _serialize(parsed.tool_calls), "protocol_error": None,
                 "last_fingerprint": fingerprint, "repeat_count": repeat_count,
             }
 
-        return {"step": step, "tokens": tokens, "messages": [message], "pending": [],
+        return {"step": step, "tokens": tokens, **token_state, "messages": [message], "pending": [],
                 "protocol_error": None, "final_answer": parsed.text}
 
     async def protocol_retry_node(state: AgentState) -> dict:

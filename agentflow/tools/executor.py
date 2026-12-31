@@ -35,12 +35,14 @@ class ToolOutcome:
 
 class ToolExecutor:
     def __init__(self, registry: ToolRegistry, invocations, bus: EventBus,
-                 max_concurrency: int = 4, timeout_s: float = 10.0) -> None:
+                 max_concurrency: int = 4, timeout_s: float = 10.0,
+                 metrics=None) -> None:
         self.registry = registry
         self.invocations = invocations
         self.bus = bus
         self.max_concurrency = max_concurrency
         self.timeout_s = timeout_s
+        self.metrics = metrics
 
     async def execute(self, run_id: str, calls: list[ToolCall],
                       ctx: ToolContext) -> list[ToolOutcome]:
@@ -113,6 +115,12 @@ class ToolExecutor:
         if outcome.code:
             payload["code"] = outcome.code
         await self.bus.emit(run_id, "tool.result", payload)
+        if self.metrics is not None:
+            ok = str(outcome.ok).lower()
+            self.metrics.inc("agentflow_tool_calls_total", {"ok": ok})
+            self.metrics.observe("agentflow_tool_duration_seconds",
+                                 outcome.duration_ms / 1000.0,
+                                 {"tool": outcome.name, "ok": ok})
 
 
 def _dumps(value: Any) -> str:

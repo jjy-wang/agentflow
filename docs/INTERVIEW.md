@@ -22,7 +22,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 **备选（投后端岗或需要补充工程能力时替换第 4 条）**
 
 5. 工具执行层实现有界并发（信号量 4）与 `(run_id, tool_call_id)` 幂等：`tool.call` 按原始顺序先发、`tool.result` 按完成顺序回推、回灌上下文按原始顺序排列，单工具失败降级为可回灌结果而非整轮失败。
-6. 将 Spring Boot 版运行时重构为 Python + LangGraph：用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，保留五道闸、协议自愈、审批与回放四项能力，主代码 9,054 行 → 2,381 行，59 个离线用例覆盖关键路径。
+6. 将 Spring Boot 版运行时重构为 Python + LangGraph：用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，保留五道闸、协议自愈、审批与回放四项能力，主代码 9,054 行 → 2,842 行，72 个离线用例覆盖关键路径。
 
 ---
 
@@ -30,9 +30,9 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 > 这是我做的一个 Agent 运行时，定位是"长任务跑得稳、断线能续、风险操作有人兜底"。技术上是 Python + LangGraph，图里三个节点：`agent` 调模型并解析输出，`tools` 执行工具并把结果回灌，`guard` 复查预算。模型走的是 OpenAI 兼容协议，本地默认用确定性 mock 模型，所以测试和演示都不需要 Key。
 >
-> 我主要解决了四个问题：一是模型会原地打转，我做了五道闸；二是模型偶尔吐出半截 JSON，我做成了回灌自愈而不是直接失败；三是高风险操作要人工放行，我用 LangGraph 的 interrupt 做成了可恢复挂起；四是断线会丢事件，我用 seq + `Last-Event-ID` 做回放。测试是 59 个离线用例，压测是 20 并发 100 次 run 全成功。
+> 我主要解决了四个问题：一是模型会原地打转，我做了五道闸；二是模型偶尔吐出半截 JSON，我做成了回灌自愈而不是直接失败；三是高风险操作要人工放行，我用 LangGraph 的 interrupt 做成了可恢复挂起；四是断线会丢事件，我用 seq + `Last-Event-ID` 做回放。平台侧还补了 HTTP 幂等、租户限流、Prometheus 指标和取消传播。测试是 72 个离线用例，压测是 20 并发 100 次 run 全成功。
 
-**如果面试官只给 15 秒**：只说"用 LangGraph 搭的 Agent 运行时，重点做了审批挂起恢复、事件断线回放、五道闸控成本，59 个用例，本地压测 100/100 成功"。
+**如果面试官只给 15 秒**：只说"用 LangGraph 搭的 Agent 运行时，重点做了审批挂起恢复、事件断线回放、五道闸控成本，72 个用例，本地压测 100/100 成功"。
 
 ---
 
@@ -112,7 +112,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 |---|---|
 | 挂起时线程会阻塞吗？ | 不阻塞。`interrupt()` 是抛出一个特殊异常把控制权交回调用方，协程结束，没有线程在等。 |
 | 驳回怎么处理？ | 审批单置 `REJECTED`，`resume` 拿到 `approved=false`，run 以 `CANCELED` 收敛并发 `run.rejected` 事件，工具一次都不执行。 |
-| 审批超时怎么办？ | 目前只有 `approval_timeout_minutes` 配置，会带在事件里给前端提示，但**没有定时任务自动收敛**——这是已知缺口，我把定时对账列在路线图里。别答成"超时自动取消"，代码里没有。 |
+| 审批超时怎么办？ | 有后台对账任务，间隔 `approval_check_interval_seconds`（默认 30s）：超时的 `PENDING` 单 CAS 置 `EXPIRED`，run 落 `TIMEOUT` / 错误码 `APPROVAL_TIMEOUT`，并发一条 `run.failed`。注意它只收敛状态，不会替人做决定。 |
 | 审批人身份存哪？ | `decided_by` 落在审批单上，事件里也带 `by`；身份本身来自 `X-Api-Key` 映射的租户，没有做完整的 RBAC。 |
 | 多个高风险工具在同一轮？ | 按整批预判建一张单（只记录首个工具名），`pending[]` 里带全量，审批通过后整批执行。 |
 | 能不能改成"每次都人工确认"？ | 可以，把工具 `risk` 全置 HIGH 即可，但那是产品策略不是实现问题。 |
@@ -265,6 +265,47 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 ---
 
+## 8.5 平台治理：幂等 / 限流 / 指标 / 取消
+
+### 8.5.1 30 秒版
+
+> Agent 平台除了"能跑"，还要防住四类线上事故：客户端超时重试造出重复 run、单租户把配额打满、出问题没有指标可看、用户想停停不掉。我对应做了四件事：`Idempotency-Key` 的 HTTP 幂等、租户级令牌桶限流、`/metrics` 暴露低基数指标、以及 `POST /runs/{id}/cancel` 的取消传播。
+
+### 8.5.2 2 分钟版
+
+**① HTTP 幂等**
+> 语义和 Stripe 一致：客户端带 `Idempotency-Key`，服务端先 `SET NX` 抢占这个 key 并写入本次 runId。抢到就正常创建；抢不到就 `GET` 出首次的 runId，直接把那个 run 的当前状态返回，响应头标 `Idempotent-Replayed: true`。如果抢占失败但还读不到 runId（说明另一个请求正在处理），返回 409 让客户端稍后重试，而不是让它以为成功。创建失败会释放 key，允许客户端用同一 key 重试。
+
+**② 租户限流**
+> 令牌桶，容量 `quota_per_minute`、速率 `quota_per_minute/60`。Redis 里用一段 Lua 脚本做 `HMGET → 补充 → 判断 → HSET` 的原子操作，避免"读-改-写"竞态；Redis 不可用时降级成进程内桶，宁可单机限流也不让请求全挂。超限返回 429 并给 `Retry-After`，客户端能自己退避。
+
+**③ 指标**
+> `/metrics` 输出 Prometheus 文本：run 状态计数、run 时长直方图、LLM TTFT、prompt/completion token、工具耗时（带工具名和成功标记）。只放低基数标签，runId/tenantId 一律不进指标——那会把时序库打爆，这些维度去事件流里查。
+
+**④ 取消传播**
+> 流式/后台 run 会持有 task 引用，cancel 时直接 `task.cancel()`；协程在 `CancelledError` 分支里落 `CANCELED` 并发 `run.canceled` 终态事件，正在跑的模型流会被一起断掉。已经结束的 run 返回 `NOT_CANCELABLE`，不假装成功。
+
+### 8.5.3 追问与答法
+
+| 追问 | 答 |
+|---|---|
+| 幂等 key 存哪？ | Redis（TTL 24h），无 Redis 时进程内字典。**没有落 PG**，Redis 整体丢失会让幂等窗口失效，但只影响重复提交拦截，不影响已创建的 run。 |
+| 为什么不用数据库唯一键做幂等？ | 可以，而且更稳；我用 Redis 是为了低延迟与自动过期。要更强一致就落一张 `t_idempotency(key, run_id)` 表，这是明确的加强项。 |
+| 限流为什么按请求不按 token？ | 请求级限流实现简单、能挡住打满；token 级配额需要预扣与结算对账（Java 版做过，Python 版没迁），属于路线图。 |
+| 无 Redis 时多实例限流还准吗？ | 不准，每实例各自一份桶，总配额会被放大。这是降级取舍，生产必须用 Redis。 |
+| 指标会不会高基数？ | 不会，只有 status/tool/ok 这几个枚举值；需要按租户或 run 分析时走事件表 SQL。 |
+| 取消后工具会不会还在跑？ | 工具是 `await` 在当前任务里的，任务取消会抛进工具执行；如果工具是外部长耗时调用，需要它自己响应取消（当前工具都是毫秒级查询）。 |
+| 审批超时对账会不会误杀？ | 只对 `PENDING` 且超过阈值的单生效，CAS 更新，人工刚好同时审批时只有一个成功。 |
+
+### 8.5.4 诚实边界
+
+- 幂等键在 Redis / 进程内，没有 PG 兜底；
+- 限流是请求级，不是 token 级；
+- 指标只有进程内聚合，多实例需要 Prometheus 拉取后再聚合（`/metrics` 本身支持多实例分别抓）；
+- 没有分布式 trace（OpenTelemetry），排障靠事件流 + 日志。
+
+
+
 ## 9. 重构收益（Java → Python/LangGraph）
 
 ### 9.1 怎么讲
@@ -289,7 +330,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 | 数字 | 能说的话 | 不能说 |
 |---|---|---|
-| 59 通过 / 2 跳过 | `pytest`，本地存储 + mock 模型；跳过的 2 个是 PG + Redis 集成用例 | "覆盖 90%" |
+| 72 通过 / 2 跳过 | `pytest`，本地存储 + mock 模型；跳过的 2 个是 PG + Redis 集成用例 | "覆盖 90%" |
 | 164.68 runs/s | 单进程、local 存储、mock 模型，20 并发 × 5 轮 | "线上吞吐" |
 | P50/P95/P99 = 106.6/161.1/163.1 ms | 同上，测的是编排开销（图执行 + 工具 + 事件写入） | "端到端延迟" |
 | Recall@5 0.50→1.00 | 离线夹具 10×10 的策略对比 | "线上召回率提升" |
@@ -339,7 +380,7 @@ FastAPI ──► AgentRuntime（run 生命周期 / 状态落库 / 恢复）
 
 按这五层答，每层说一句取舍：
 
-1. **接入层**：API Key → 租户；同步 + SSE 两种语义；幂等键（我做在 run 维度，HTTP 层幂等是路线图）。
+1. **接入层**：API Key → 租户；同步 + SSE 两种语义；HTTP 层 `Idempotency-Key`（Redis `SET NX`，重复返回同一 run，并发重复 409），工具层再按 `(run_id, tool_call_id)` 做二级幂等。
 2. **编排层**：图/状态机，不用裸循环；状态必须可序列化，才能恢复。
 3. **能力层**：工具注册 + schema 校验 + 风险分级 + 幂等；模型网关做配额、舱壁、fallback（Java 版做过，Python 版未迁）。
 4. **存储层**：PG 存 run/事件/审批/幂等/记忆，Redis 只做缓存与热点，pgvector 存记忆向量。
@@ -367,4 +408,4 @@ FastAPI ──► AgentRuntime（run 生命周期 / 状态落库 / 恢复）
 - [ ] 能说清 seq 为什么用 `UPDATE … RETURNING` 而不是应用层自增
 - [ ] 记得主动交代：mock 模型、单进程、离线夹具三个口径
 - [ ] 记得说"审批超时没有自动收敛任务"，别吹
-- [ ] 被问到没做的（MCP、多 Agent、HTTP 幂等、指标）直接说"没做，在路线图里"
+- [ ] 被问到没做的（MCP、多 Agent、token 级配额、分布式 trace）直接说"没做，在路线图里"

@@ -193,6 +193,33 @@ class PgApprovalStore:
             )
             return cur.rowcount > 0
 
+    async def expire(self, approval_id: str) -> bool:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE t_approval SET status = 'EXPIRED', decided_at = now() "
+                "WHERE id = %s AND status = 'PENDING'",
+                (approval_id,),
+            )
+            return cur.rowcount > 0
+
+    async def list_expired(self, timeout_minutes: int, limit: int = 50) -> list[ApprovalRecord]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM t_approval WHERE status = 'PENDING' "
+                "AND created_at < now() - make_interval(mins => %s) "
+                "ORDER BY created_at LIMIT %s",
+                (timeout_minutes, limit),
+            )
+            rows = await cur.fetchall()
+        return [
+            ApprovalRecord(
+                id=r["id"], run_id=r["run_id"], step_index=r["step_index"],
+                tool_name=r["tool_name"], args=r["args"], status=r["status"],
+                decided_by=r["decided_by"], created_at=r["created_at"], decided_at=r["decided_at"],
+            )
+            for r in rows
+        ]
+
     async def list_pending(self, tenant_id: int) -> list[ApprovalRecord]:
         async with self.pool.connection() as conn:
             cur = await conn.execute(

@@ -13,7 +13,8 @@ from typing import AsyncIterator
 
 log = logging.getLogger(__name__)
 
-TERMINAL_EVENTS = {"run.finished", "run.failed", "run.rejected", "run.waiting_approval"}
+TERMINAL_EVENTS = {"run.finished", "run.failed", "run.rejected", "run.canceled",
+                   "run.waiting_approval"}
 
 
 class EventBus:

@@ -49,6 +49,13 @@ class ApprovalService:
     async def pending(self, tenant_id: int) -> list[ApprovalRecord]:
         return await self.store.list_pending(tenant_id)
 
+    async def list_expired(self, limit: int = 50) -> list[ApprovalRecord]:
+        """超过审批时限仍未决策的单据（由后台任务对账收敛）。"""
+        return await self.store.list_expired(self.timeout_minutes, limit)
+
+    async def expire(self, approval_id: str) -> bool:
+        return await self.store.expire(approval_id)
+
 
 def new_approval_id() -> str:
     return uuid.uuid4().hex

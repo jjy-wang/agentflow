@@ -56,6 +56,11 @@ class Settings(BaseSettings):
 
     # ---- 审批 ----
     approval_timeout_minutes: int = 30
+    approval_check_interval_seconds: float = 30.0
+
+    # ---- 平台治理 ----
+    quota_per_minute: int = 0            # 单租户每分钟请求数，0 = 关闭
+    idempotency_ttl_seconds: int = 86_400
 
     # ---- 事件 ----
     event_hot_limit: int = 500

@@ -4,7 +4,7 @@
 
 ```
 Java/Spring Boot 版已完成重构为 Python 版（LangGraph 负责编排，其余自研）
-主代码 2,381 行 / 31 文件 | 测试 539 行 / 11 文件（59 用例 + 2 集成用例）
+主代码 2,842 行 / 35 文件 | 测试 675 行 / 12 文件（72 用例 + 2 集成用例）
 ```
 
 ---
@@ -18,6 +18,7 @@ Java/Spring Boot 版已完成重构为 Python 版（LangGraph 负责编排，其
 | 高风险操作不可放行 | 删资产、下线机器只能整条链路禁止 | HITL：高风险工具挂起、审批后从 checkpoint 续跑、工具恰好执行一次 |
 | 模型输出不合协议 | 半截 JSON 直接判 run 失败 | 协议守卫：回灌协议说明自愈，限 2 次且计入步数预算 |
 | 记忆召不回 | 阈值过滤把召回名额吃光 / 口语化 query 向量不命中 | 候选窗口 topK×3 + 关键词字面兜底（附离线评测夹具） |
+| 重试与超额调用 | 客户端超时重试造出重复 run；单租户把配额打满 | `Idempotency-Key` 幂等 + 租户令牌桶 + Prometheus 指标 |
 
 ## 架构
 
@@ -85,6 +86,16 @@ curl -s -X POST localhost:8080/v1/agent/runs \
   -d '{"query":"帮我删除 asset-001"}'          # status=WAITING_APPROVAL, approval_id=...
 curl -s -X POST localhost:8080/v1/agent/approvals/<approvalId>/approve \
   -H 'X-Api-Key: demo-key-123456' -H 'Content-Type: application/json' -d '{"by":"alice"}'
+
+# 幂等：同一个 Idempotency-Key 重复提交只会创建一个 run
+curl -s -X POST localhost:8080/v1/agent/runs \
+  -H 'X-Api-Key: demo-key-123456' -H 'Idempotency-Key: req-001' \
+  -H 'Content-Type: application/json' -d '{"query":"排查一下资产和漏洞"}'
+
+# 观测与取消
+curl -s localhost:8080/metrics | head -20
+curl -s localhost:8080/readyz
+curl -s -X POST localhost:8080/v1/agent/runs/<runId>/cancel -H 'X-Api-Key: demo-key-123456'
 ```
 
 ## 三个特色能力
@@ -110,10 +121,21 @@ curl -s -X POST localhost:8080/v1/agent/approvals/<approvalId>/approve \
 
 输出协议：assistant 必须是"纯文本"或"合法 tool_calls"。违规时不判死，而是把错误 + 协议说明作为 system 消息回灌，限 2 次、计入步数预算，第 3 次以 `PROTOCOL_INVALID` 失败。
 
+## 平台治理（大厂标配）
+
+| 能力 | 实现 | 语义 |
+|---|---|---|
+| HTTP 幂等 | `Idempotency-Key` + Redis `SET NX`（无 Redis 时进程内） | 重复提交返回同一个 run，响应头 `Idempotent-Replayed: true`；并发重复返回 409 |
+| 租户限流 | 令牌桶（Redis Lua 原子；无 Redis 降级进程内桶） | 超限返回 429 + `Retry-After`，容量/速率由 `AGENTFLOW_QUOTA_PER_MINUTE` 控制，0 = 关闭 |
+| 指标 | `/metrics` Prometheus 文本 | run 状态计数、run 时长直方图、LLM TTFT、token、工具耗时；只有低基数标签 |
+| 探针 | `/healthz`（存活）、`/readyz`（存储 + Redis 就绪） | 就绪失败返回 `degraded`，不伪装成 ok |
+| 取消传播 | `POST /runs/{id}/cancel` | 运行中任务 `cancel()`、收尾 `CANCELED` + `run.canceled`；终态返回 `NOT_CANCELABLE` |
+| 审批超时 | 后台对账任务（间隔可配） | `PENDING` 超过 `approval_timeout_minutes` → `EXPIRED`，run 以 `APPROVAL_TIMEOUT` 收敛 |
+
 ## 测试与实测
 
 ```bash
-python -m pytest -q                     # 59 passed, 2 skipped（PG/Redis 集成用例默认跳过）
+python -m pytest -q                     # 72 passed, 2 skipped（PG/Redis 集成用例默认跳过）
 AGENTFLOW_TEST_PG=1 python -m pytest tests/test_pg_integration.py   # 需 docker compose up
 python scripts/eval_recall.py           # 离线召回对比
 python scripts/bench.py --concurrency 20 --rounds 5
@@ -121,7 +143,7 @@ python scripts/bench.py --concurrency 20 --rounds 5
 
 | 指标 | 数值 | 口径 |
 |---|---|---|
-| 用例 | 59 通过 / 2 跳过 | `pytest`，本地存储，mock 模型 |
+| 用例 | 72 通过 / 2 跳过 | `pytest`，本地存储，mock 模型 |
 | 并发压测 | 100/100 成功，164.68 runs/s | 单进程、local 存储、mock 模型（测的是编排开销，不含真实模型延迟） |
 | 延迟 | P50 106.6 / P95 161.1 / P99 163.1 ms | 同上，20 并发 × 5 轮 |
 | 召回 | Recall@5 0.50→1.00，Precision@5 0.20→0.40 | 离线夹具 10×10，**非线上 A/B** |
@@ -138,6 +160,7 @@ agentflow/
 ├── events/           # 事件总线（seq、PG + Redis、follow）
 ├── llm/              # 模型工厂（mock / OpenAI 兼容）+ embedding
 ├── memory/           # 召回策略、记忆服务、离线评测
+├── platform/         # HTTP 幂等、租户令牌桶、Prometheus 指标
 ├── storage/          # PG 与本地两套存储 + migrations
 ├── tools/            # 工具注册表、7 个内置工具、执行器
 ├── protocol.py       # 输出协议守卫
@@ -155,3 +178,5 @@ docs/                 # AGENT.md（设计）、INTERVIEW.md（面试口径）、
 2. 没有端到端 Agent 效果评测：只有召回离线夹具与编排压测，任务成功率、答案质量未量化。
 3. 工具是演示数据源（内存里的资产/漏洞表），不是真实 CMDB / 漏洞库。
 4. 未接入 MCP、流式工具、多 Agent 编排——这些是路线图，不是已完成。
+5. 幂等键存 Redis（TTL 24h）或进程内，未落 PG：Redis 整体丢失时幂等窗口失效，只影响重复提交的拦截，不影响 run 本身。
+6. 限流是单租户维度的请求级令牌桶，不是 token 级配额；多实例共享依赖 Redis，无 Redis 时退化为进程内桶。
