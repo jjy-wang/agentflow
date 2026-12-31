@@ -22,7 +22,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 **备选（投后端岗或需要补充工程能力时替换第 4 条）**
 
 5. 工具执行层实现有界并发（信号量 4）与 `(run_id, tool_call_id)` 幂等：`tool.call` 按原始顺序先发、`tool.result` 按完成顺序回推、回灌上下文按原始顺序排列，单工具失败降级为可回灌结果而非整轮失败。
-6. 将 Spring Boot 版运行时重构为 Python + LangGraph：用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，保留五道闸、协议自愈、审批与回放四项能力，主代码 9,054 行 → 2,842 行，72 个离线用例覆盖关键路径。
+6. 将 Spring Boot 版运行时重构为 Python + LangGraph：用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，保留五道闸、协议自愈、审批与回放四项能力，主代码 9,054 行 → 2,849 行，73 个离线用例覆盖关键路径。
 
 ---
 
@@ -30,9 +30,9 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 > 这是我做的一个 Agent 运行时，定位是"长任务跑得稳、断线能续、风险操作有人兜底"。技术上是 Python + LangGraph，图里三个节点：`agent` 调模型并解析输出，`tools` 执行工具并把结果回灌，`guard` 复查预算。模型走的是 OpenAI 兼容协议，本地默认用确定性 mock 模型，所以测试和演示都不需要 Key。
 >
-> 我主要解决了四个问题：一是模型会原地打转，我做了五道闸；二是模型偶尔吐出半截 JSON，我做成了回灌自愈而不是直接失败；三是高风险操作要人工放行，我用 LangGraph 的 interrupt 做成了可恢复挂起；四是断线会丢事件，我用 seq + `Last-Event-ID` 做回放。平台侧还补了 HTTP 幂等、租户限流、Prometheus 指标和取消传播。测试是 72 个离线用例，压测是 20 并发 100 次 run 全成功。
+> 我主要解决了四个问题：一是模型会原地打转，我做了五道闸；二是模型偶尔吐出半截 JSON，我做成了回灌自愈而不是直接失败；三是高风险操作要人工放行，我用 LangGraph 的 interrupt 做成了可恢复挂起；四是断线会丢事件，我用 seq + `Last-Event-ID` 做回放。平台侧还补了 HTTP 幂等、租户限流、Prometheus 指标和取消传播。测试是 73 个离线用例，压测是 20 并发 100 次 run 全成功。
 
-**如果面试官只给 15 秒**：只说"用 LangGraph 搭的 Agent 运行时，重点做了审批挂起恢复、事件断线回放、五道闸控成本，72 个用例，本地压测 100/100 成功"。
+**如果面试官只给 15 秒**：只说"用 LangGraph 搭的 Agent 运行时，重点做了审批挂起恢复、事件断线回放、五道闸控成本，73 个用例，本地压测 100/100 成功"。
 
 ---
 
@@ -310,7 +310,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 ### 9.1 怎么讲
 
-> 这个项目最早是 Spring Boot 版，9,054 行主代码、149 个文件。后来我重构成 Python + LangGraph，主代码 2,381 行、31 个文件，同时保留了五道闸、协议自愈、审批挂起、事件回放四项能力。
+> 这个项目最早是 Spring Boot 版，9,054 行主代码、149 个文件。后来我重构成 Python + LangGraph，主代码 2,849 行、35 个文件，同时保留了五道闸、协议自愈、审批挂起、事件回放四项能力。
 >
 > 行数下降主要是因为三件事被框架接管了：状态机与恢复任务换成 checkpointer、循环换成图的边、消息与模型调用换成 LangChain 的消息抽象。自研的部分反而更聚焦在业务语义上：闸门规则、协议守卫话术、审批幂等、事件回放策略。
 >
@@ -330,11 +330,11 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 | 数字 | 能说的话 | 不能说 |
 |---|---|---|
-| 72 通过 / 2 跳过 | `pytest`，本地存储 + mock 模型；跳过的 2 个是 PG + Redis 集成用例 | "覆盖 90%" |
+| 73 通过 / 2 跳过 | `pytest`，本地存储 + mock 模型；跳过的 2 个是 PG + Redis 集成用例 | "覆盖 90%" |
 | 164.68 runs/s | 单进程、local 存储、mock 模型，20 并发 × 5 轮 | "线上吞吐" |
 | P50/P95/P99 = 106.6/161.1/163.1 ms | 同上，测的是编排开销（图执行 + 工具 + 事件写入） | "端到端延迟" |
 | Recall@5 0.50→1.00 | 离线夹具 10×10 的策略对比 | "线上召回率提升" |
-| 9,054 → 2,381 行 | Java 版 → Python 版主代码行数 | "代码质量提升 X 倍" |
+| 9,054 → 2,849 行 | Java 版 → Python 版主代码行数 | "代码质量提升 X 倍" |
 | 挂起期间工具调用 0 次 | 单测断言事件里没有 `tool.call` | — |
 | approve 后 `deleted` 0→1 | 单测断言答案里 `deleted: 1`、`idempotent: false` | — |
 

@@ -4,7 +4,7 @@
 
 ```
 Java/Spring Boot 版已完成重构为 Python 版（LangGraph 负责编排，其余自研）
-主代码 2,842 行 / 35 文件 | 测试 675 行 / 12 文件（72 用例 + 2 集成用例）
+主代码 2,849 行 / 35 文件 | 测试 693 行 / 12 文件（73 用例 + 2 集成用例）
 ```
 
 ---
@@ -143,7 +143,7 @@ python scripts/bench.py --concurrency 20 --rounds 5
 
 | 指标 | 数值 | 口径 |
 |---|---|---|
-| 用例 | 72 通过 / 2 跳过 | `pytest`，本地存储，mock 模型 |
+| 用例 | 73 通过 / 2 跳过 | `pytest`，本地存储，mock 模型 |
 | 并发压测 | 100/100 成功，164.68 runs/s | 单进程、local 存储、mock 模型（测的是编排开销，不含真实模型延迟） |
 | 延迟 | P50 106.6 / P95 161.1 / P99 163.1 ms | 同上，20 并发 × 5 轮 |
 | 召回 | Recall@5 0.50→1.00，Precision@5 0.20→0.40 | 离线夹具 10×10，**非线上 A/B** |
@@ -167,7 +167,7 @@ agentflow/
 ├── query.py          # query 归一化
 ├── config.py         # 全部配置（AGENTFLOW_* 环境变量）
 └── main.py           # uvicorn 入口
-tests/                # 59 个离线用例 + PG/Redis 集成用例
+tests/                # 73 个离线用例 + PG/Redis 集成用例
 scripts/              # bench.py（压测）、eval_recall.py（召回评测）
 docs/                 # AGENT.md（设计）、INTERVIEW.md（面试口径）、RESUME.md / RESUME-PACK.md（简历素材）
 ```

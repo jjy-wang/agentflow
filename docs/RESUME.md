@@ -26,7 +26,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 
 5. **平台治理**：HTTP 层 `Idempotency-Key` + Redis `SET NX` 做幂等，重复提交返回同一个 run（响应头 `Idempotent-Replayed`），并发重复返回 409；租户级令牌桶用 Redis Lua 原子扣减，超限 429 + `Retry-After`，Redis 故障降级为进程内桶；`/metrics` 输出 run 状态、时长直方图、LLM TTFT、token 与工具耗时，只保留低基数标签。
 
-6. **重构收益**：把 Spring Boot 版运行时重构为 Python + LangGraph，用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，主代码 9,054 行 → 2,842 行，同时保留五道闸、协议自愈、审批与回放四项能力，72 个离线用例覆盖关键路径。
+6. **重构收益**：把 Spring Boot 版运行时重构为 Python + LangGraph，用框架的 checkpoint / interrupt 替换自研状态机与恢复任务，主代码 9,054 行 → 2,849 行，同时保留五道闸、协议自愈、审批与回放四项能力，73 个离线用例覆盖关键路径。
 
 7. **本地压测**：单进程 + 本地存储 + mock 模型下 20 并发 × 5 轮共 100 次 run 全部成功，164.68 runs/s，P50/P95/P99 = 106.6/161.1/163.1 ms（测的是编排开销，不含真实模型延迟）。
 
@@ -40,7 +40,7 @@ Python 3.11 / LangGraph / FastAPI / PostgreSQL + pgvector / Redis
 | 164.68 runs/s | 单进程、local 存储、mock 模型，不含网络与真实模型延迟 |
 | P50/P95/P99 = 106.6/161.1/163.1 ms | 20 并发 × 5 轮共 100 次 run，同上口径 |
 | Recall@5 0.50→1.00 | 离线夹具 10×10，策略对比，不是线上 A/B |
-| 9,054 → 2,842 行 | 重构前后主代码行数（Java 版 149 文件，Python 版 35 文件） |
+| 9,054 → 2,849 行 | 重构前后主代码行数（Java 版 149 文件，Python 版 35 文件） |
 
 **不要写**："百万 QPS""高可用多活""任务成功率 95%""降本 40%"——没有对应实验。
 
