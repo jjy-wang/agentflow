@@ -1,130 +1,142 @@
-# AGENT —— Agent 执行引擎设计
+# AGENT —— LangGraph 编排设计
 
-## ReAct 流程
+## 图结构
 
-`ReActLoop` 实现 Thought → Action → Observation 循环，单 run 上限 12 步（`agentflow.agent.max-steps`）：
+```
+START → prepare → agent ─┬─(协议违规) → protocol_retry → agent
+                         ├─(tool_calls) → tools → guard ─┬→ agent
+                         └─(纯文本) → END                 └→ END
+```
 
-1. **组装上下文**：`ContextBuilder` 按 token 预算缝出 prompt（见"上下文预算"）。
-2. **调用模型**：`LlmInvoker` 走配额预扣 → 舱壁信号量 → 流式调用，`llm.delta` 事件实时外推。
-3. **解析输出**：模型输出为纯文本则作为候选最终答案；为工具调用（`tool_call`）则进入 Action。
-4. **执行工具**：`ToolExecutor` 依次做 JSON Schema 参数校验 → 白名单校验 → 幂等检查 → 超时执行。参数不合法、工具不存在、执行异常都把截断后的错误信息作为 Observation 以 `role=tool` 回灌，由模型自行决定下一步（改参数、换工具或直接作答）。框架层**不做工具级重试**：参数类型错这类确定性失败重试只会放大下游压力，且掩盖真实错误；同一 `(工具, 参数)` 连续第 2 次出现即被 `LoopGuard#checkRepeat` 的重复指纹闸判定为原地打转并终止。
-5. **循环守卫**：每步结束过 `LoopGuard` 五道闸（见"断点续跑"前小节），通过则进入下一步，否则终止并给出终止原因。
-6. **收敛**：模型连续一轮无工具调用即输出最终答案，状态机转 `SUCCEEDED`。
-
-`PlanExecuteLoop` 面向复杂任务：第一步让模型输出结构化计划（JSON mode，校验失败带错误信息回灌重试），随后按计划逐步执行，避免每步重新全量推理；计划落 `state_json`，续跑时从计划断点继续。
-
-## 结构化输出回灌重试
-
-模型偶发吐出不符合输出协议的内容（典型是 tool_calls 的 `function.arguments` 为截断/未闭合的半截 JSON），旧行为是 `ToolExecutor` 解析抛错直接判 run 失败。现改为协议自愈：
-
-1. **校验**：每轮输出聚合后先过 `OutputProtocolGuard`。协议约定：assistant 输出要么纯文本最终答复，要么一个或多个 tool_calls 且每个 `arguments` 必须是合法 JSON 对象。
-2. **回灌**：校验失败不判死。违规输出仅以纯文本留档（不落 tool_calls，避免上下文配对污染），把"格式错误 + 协议说明"作为一条 `role=system` 反馈消息回灌上下文，递归进入下一步让模型重新输出。
-3. **上限**：单 run 最多回灌 2 次，第 3 次违规以 `PROTOCOL_INVALID` 判失败。重试走 `loop()` 入口，`nextStep()` 正常计数，回灌天然计入 LoopGuard 步数预算，不会绕过五道闸死循环。
-4. **可观测**：每次回灌发一条 `step.started` 事件（`kind=PROTOCOL_RETRY`，附 retry 序号）；次数以日志记录（`结构化输出协议违规，回灌重试 runId=... retry=...`）。
-
-## 工具协议
-
-- **声明**：工具用 `@Tool` / `@ToolParam` 注解声明在 Spring Bean 方法上（见 `tools/AssetTools`、`VulnTools`、`ReportTools`、`AssetAdminTools`），`ToolRegistry` 启动期扫描注册。
-- **Schema**：`SchemaGenerator` 从方法签名与注解生成 JSON Schema，随请求下发给模型，使模型按契约出参。
-- **校验**：入参先过 networknt json-schema-validator，幻觉参数（类型错、缺必填、多字段）在进业务前被拦掉。
-- **白名单**：只允许已注册工具；模型幻觉出不存在的工具名，返回"工具不存在"作为 Observation 回灌。
-- **幂等**：每次工具执行以 `(run_id, tool_call_id)` 唯一约束写入 `tool_invocation`，重复调用 `ON CONFLICT DO NOTHING` 直接返回首次结果，断点续跑不会重复执行。
-- **审批**：`riskLevel=HIGH` 的工具（如 `asset_delete`）执行前挂起，run 转 `WAITING_APPROVAL`，审批通过/拒绝后经 `ApprovalService` 恢复或终止。
-- **超时**：每个工具带超时预算，超时按失败回灌并计入 `tool.call.duration{code=timeout}`。
-
-内置 7 个工具：`asset_search`、`asset_detail`、`vuln_search`、`report_generate`、`asset_delete`（高风险）、`memory_recall`、`memory_write`。
-
-## 同轮工具调用有界并行
-
-模型一轮可能给出多个相互独立的工具调用（如同时查资产与漏洞）。旧实现 `Flux.concat` 串行执行，一轮 3 个 1 秒的工具就要 3 秒，与"高并发 Agent 运行时"的定位不符。现改为有界并行：
-
-- **为什么能并行**：工具是远程/DB 查询，彼此无共享可变状态；真正需要串行的是"事件顺序"和"上下文写入顺序"，而不是执行本身。
-- **有界**：`agentflow.tool.parallel.enabled`（默认 true）+ `agentflow.tool.parallel.max-concurrency`（默认 4），实现为 `Flux.fromIterable(monos).flatMap(m -> m, maxConcurrency)`。在途工具数不超过上限，避免一轮 20 个工具把连接池与下游打满。关闭开关后退回 `Flux.concat`，保留旧串行语义可回退。
-- **顺序保证**：
-  1. 所有 `tool.call` 事件在开跑前按模型给出的原始顺序先发完，前端可以先渲染全部调用占位；
-  2. `tool.result` 按实际完成顺序发送，前端用 `callId` 关联，允许乱序；
-  3. 每个执行结果与原始下标绑定，整轮结束后按原始顺序排序再写入上下文，模型看到的 `role=tool` 消息顺序始终稳定，复现性不因调度抖动而改变。
-- **失败降级**：单个工具异常转为一条失败结果（`error` 文本 + 错误码）回灌，模型据此自我纠正；只有本轮全部调用失败才以 `TOOL_ALL_FAILED` 向上抛错，避免把"部分可用"误判为整轮失败。
-- **并发安全**：重复调用检测在并行前顺序预检；`RunContext.incToolCall()` 改 `AtomicInteger`，指纹表改 `ConcurrentHashMap.merge`，`emit` 加锁串行化，保证并发下计数不丢、重复检测不漏、SSE seq 单调。
-
-对应测试：`ReActLoopParallelToolsTest`（乱序完成/顺序组装/单点失败/全部失败/并发上限/关闭并行）、`LoopGuardTest`（并发重复检测与计数）。
-
-## 长期记忆闭环（RAG）
-
-长期记忆不再只是"写好了没人调用"的基础设施，而是两条真实入口：
-
-1. **工具自主召回/写入**：`memory_recall(query, topK=5)` 转向量后走 `VectorMemory` 召回并按相似度返回；`memory_write(content, tags)` 经 `EmbeddingService`（先查 `EmbeddingCache`）落 pgvector 并做哈希去重。工具通过 `@Tool` 由 `ToolRegistry` 统一注册，授权仍走既有 `t_tool_grant` 机制，不写死。租户来自 `RunContext` 框架注入，不作为模型可见参数，避免模型伪造租户读写他人记忆。
-2. **预检索注入**：每轮 run 开跑前用最后一条 user 消息召回 Top-K（`agentflow.agent.memory-pre-retrieval.enabled/top-k`），拼成 system prompt 的独立小节。召回异常一律降级为"无记忆"继续执行，向量库故障不影响 run 成功。
-3. **线程模型**：`VectorMemory` 是阻塞 JDBC，内部已 `subscribeOn(boundedElastic)`；工具 handler 本身也由 `ToolExecutor` 调度到 boundedElastic，事件循环不被阻塞。
-
-对应测试：`MemoryToolsTest`（空记忆/命中）、`ReActLoopMemoryTest`（注入命中/召回失败降级）。
-
-## 上下文预算
-
-上下文不是越大越好，而是按预算缝出来的。`agentflow.agent.default-token-budget=32000`，分配比例：
-
-| 区段 | 比例 | 说明 |
+| 节点 | 职责 | 代码 |
 |---|---|---|
-| system | 0.10 | 系统提示，顺序固定以命中供应商前缀缓存 |
-| tools | 0.15 | 工具 Schema 定义 |
-| history | 0.45 | 历史消息 + 记忆召回结果 |
-| output | 0.30 | 预留给本轮输出（`maxTokens`） |
+| `prepare` | 归一化后的 query 做预检索、拼稳定前缀 prompt、发 `run.started`、初始化计数器与 `started_at` | `agent/graph.py` |
+| `agent` | 五道闸预检 → 流式调用模型（逐段发 `llm.delta`）→ 协议解析 → 决定走工具还是收尾 | `agent/graph.py` |
+| `protocol_retry` | 清空 `protocol_error` 标记，把控制权交回 `agent` 重新生成 | `agent/graph.py` |
+| `tools` | 高风险预判 + `interrupt` 挂起 + 有界并行执行 + 回灌 ToolMessage | `agent/graph.py`、`tools/executor.py` |
+| `guard` | 工具执行后复查步数/工具数/墙钟/token | `agent/guard.py` |
 
-裁剪策略按 token 不按条数：一条工具返回可能 5000 token，按条数裁会爆窗。流程：整轮滑窗裁剪最老轮次 → 仍超预算 90%（`compressor-trigger-ratio`）触发 `ContextCompressor` 摘要压缩（摘要上限 500 token）→ 关键事实（计划、工具结果）落结构化字段，不依赖自然语言摘要保真。单步另有 `maxTokens` 与全局 `token_budget` 双层防 token 爆炸。
+**为什么用 LangGraph 而不是手写 while 循环**：中断与恢复需要"执行到一半的状态"，
+自研要么把整张图的状态机手写到数据库，要么每次从零重放。LangGraph 的
+checkpointer 直接给出 `aget_state` / `aupdate_state` / `Command(resume=…)`，
+于是"挂起→审批→续跑"变成了一个协议问题，而不是一堆补偿逻辑。
 
-## 记忆
+## 状态
 
-- **短期记忆**：`SessionMemory` 维护 session / message / run 三层模型，会话是逻辑概念，run 是一次执行；历史按轮次入库供滑窗取用。
-- **长期记忆**：`VectorMemory` 基于 pgvector（HNSW 索引）做召回，余弦相似度阈值 0.75（`recall-threshold`），Top-K 5 条（`recall-top-k`），并按时效衰减（`weight-lambda=0.01`）加权；写入侧做哈希去重，embedding 经 `EmbeddingCache` 缓存，同会话并发首包用 `SingleFlight` 防击穿。
-- **摘要**：`Summarizer` 负责超长历史压缩，摘要本身限 500 token，避免摘要反向撑爆预算。
+`AgentState`（`agent/graph.py`）：
 
-## 断点续跑
+| 字段 | 含义 |
+|---|---|
+| `messages` | 对话消息（`add_messages` reducer，自动追加） |
+| `step` / `tool_calls` / `tokens` | 三个计数器，闸门与指标都用它 |
+| `started_at` / `paused_total` | 墙钟基准；审批等待时间累加进 `paused_total`，从耗时里扣掉 |
+| `last_fingerprint` / `repeat_count` | 重复调用指纹与连续次数 |
+| `pending` | 本轮待执行的 tool_calls（序列化后落 checkpoint） |
+| `protocol_error` / `protocol_retries` | 协议违规标记与已重试次数 |
+| `prompt_fingerprint` | 稳定前缀指纹，用于观察前缀缓存复用 |
+| `terminate_reason` / `error_code` | 终止原因与错误码（`MAX_STEPS` / `REPEAT_CALL` / `PROTOCOL_INVALID` …） |
 
-run 全量状态（当前步骤、计划、已执行工具、累计 token）持久化在 `state_json`；执行实例持有 60 秒租约（`agentflow.run.lease-seconds`）并周期性续期。实例宕机后租约过期，`RunRecoveryJob`（每 5 秒一批，批量 50）用 `SELECT ... FOR UPDATE SKIP LOCKED` 抢占到期 run，从 `state_json` 恢复现场继续执行。LLM 调用本身不能续传，只能整步重发，因此单步成本受控、工具必须幂等——这正是 `(run_id, tool_call_id)` 唯一约束存在的原因。
+## 五道闸
 
-**LoopGuard 五道闸**（防死循环）：
+实现：`agent/guard.py#check`，纯函数，单测覆盖每一道闸。
 
 | 闸 | 阈值 | 触发行为 |
 |---|---|---|
 | 最大步数 | 12 | 终止，输出"已达最大步数" |
-| 工具调用总数 | 8 | 终止 |
-| 墙钟超时 | 120s | 终止，run 转 `TIMEOUT` |
+| 工具调用总数 | 8 | 终止（预检时按"已用 + 本轮将调用"计算，超限当轮就不执行） |
+| 墙钟超时 | 120s | 终止，`WALL_CLOCK_TIMEOUT` |
 | token 预算 | 32k | 终止，避免单 run 无限消耗 |
-| 重复调用指纹 | 连续 2 次相同 | 对 `(工具, 参数)` 做哈希，连续相同即终止 |
+| 重复调用指纹 | 连续 2 次相同 | 对 `(工具名, 参数)` 做 sha256 前 16 位，连续相同即终止 |
 
-## 能力对照表
+校验时机：`agent` 调模型前（步数/token/墙钟）、拿到 tool_calls 后（工具数/重复指纹）、`guard` 节点（工具执行后再复查一次）。
+
+## 协议自愈
+
+模型半截 JSON / `name` 缺失 / `arguments` 不是对象时：
+
+1. 违规输出**只以纯文本留档**，不写入 tool_calls，避免上下文里出现"有 call 无 result"的污染；
+2. 追加一条 system 消息说明协议与具体错误；
+3. 回到 `agent` 重新生成，最多 2 次；第 3 次以 `PROTOCOL_INVALID` 判失败；
+4. 每次回灌发 `step.started{kind=PROTOCOL_RETRY, retry=n}`，并照常占用步数预算——自愈不能变成绕过闸门的后门。
+
+对应测试：`tests/test_protocol.py`（原生 tool_calls / 代码块 JSON / 截断 JSON / 缺 name / 回灌一次成功 / 重试耗尽失败）。
+
+## 工具执行
+
+- **声明**：`ToolSpec(name, description, args_model, handler, risk)`，参数用 pydantic 模型，`model_json_schema()` 生成 schema 下发给模型；`render()` 输出键排序后的 JSON，保证稳定前缀字节级一致。
+- **校验**：入参先过 pydantic，幻觉参数（类型错、缺必填、多字段）在进业务前被拦下，错误作为 Observation 回灌。
+- **幂等**：`(run_id, tool_call_id)` 唯一约束；重复执行命中首次结果（`cached=True`），断点续跑与节点重跑都不会产生二次副作用。
+- **并行**：同轮多个工具用 `asyncio.Semaphore(4)` 有界并发；`tool.call` 按原始顺序先发，`tool.result` 按完成顺序发，回灌的 ToolMessage 按原始顺序排列。
+- **失败**：单工具异常转失败结果让模型自我纠正，不直接判 run 失败。
+
+7 个内置工具：`asset_search`、`asset_detail`、`vuln_search`、`report_generate`、`asset_delete`（HIGH）、`memory_recall`、`memory_write`。
+
+## 人工审批（HITL）
+
+`tools` 节点内：
+
+1. 整批预判 `risk == HIGH` 的工具；
+2. `ApprovalService.request(run_id, step, tool, args)` 建单，`(run_id, step_index)` 唯一 → 节点重跑、客户端重试都复用同一张单；
+3. run 置 `WAITING_APPROVAL`，发 `run.waiting_approval`（带 `pending[]` 供前端渲染审批卡片）；
+4. `interrupt({...})` 挂起：不占线程，不执行工具；
+5. 审批接口 `POST /v1/agent/approvals/{id}/approve|reject` 先 CAS 改单，再 `ainvoke(Command(resume={"approved": …}))`；
+6. 恢复时 `aupdate_state` 累加 `paused_total`，让审批等待不计入墙钟；
+7. 通过 → 只补执行挂起批次；驳回 → `CANCELED` + `run.rejected`。
+
+**关键取舍**：审批通过后是"用快照里的参数执行"，不是"让模型重新生成参数再执行"——否则审批的人和执行的参数可能不是同一份。
+
+## 事件与断线回放
+
+- seq 由 `UPDATE t_run SET event_seq = event_seq + 1 RETURNING event_seq` 原子分配，`(run_id, seq)` 主键保证唯一与幂等；
+- 写入顺序：PG 表 `t_run_event`（事实）→ Redis 热缓存（最近 500 条 / 30 分钟）→ 唤醒订阅者；
+- 读取：优先热缓存，若热缓存起点晚于 `Last-Event-ID + 1` 则回退 PG 补洞；
+- 前端不依赖连接状态：重连带 `Last-Event-ID`，或先 `GET /runs/{id}` 看状态再决定是否回放；
+- 终止事件：`run.finished` / `run.failed` / `run.rejected` / `run.waiting_approval`，流到终止事件即关闭连接。
+
+## 上下文预算
+
+- 预算按 token 而不是条数：`agentflow.context_budget_tokens × history_ratio` 作为历史预算；
+- 从最近往前装填，装不下即停；切点落在工具结果上时向前补最多 2 条，避免出现"无源工具输出"；
+- 触发压缩时插入一条 `【上下文压缩】已省略 N 条消息…` 的 system 消息，原始消息不落盘、不二次摘要（避免摘要漂移）。
+
+## Prompt 稳定性
+
+`stable_prefix = 角色说明 + 按 name 排序的工具 schema`，动态段（长期记忆、执行计划、当前时间）一律追加在最末。
+指纹 `sha256(prefix)[:16]` 只覆盖稳定前缀，因此"用户记忆变了"不会让指纹漂移；`run.started` 事件带 `promptPrefix` 便于观察复用。
+
+## 记忆
+
+- 写入：`content_hash` 去重（`(tenant_id, content_hash)` 唯一）；
+- 召回：向量取 `topK×3` 候选 → 阈值过滤（默认 0.75）→ 时效衰减重排 → 截断 `topK`；
+- 兜底：向量结果为空时用关键词 `ILIKE` 召回，命中率直接当相似度参与重排（阈值传 0）；
+- 注入：每轮 run 开跑前用原始 query 召回 top 3，拼成 system prompt 的独立小节；召回失败降级为"无记忆"，不阻断 run。
+
+## 能力对照
 
 | # | 能力 | 实现要点 |
 |---|---|---|
-| A1 | ReAct 循环 | Thought→Action→Observation，上限 12 步；工具报错回灌自我纠正 |
-| A2 | Plan-Execute | 先出结构化计划再逐步执行，计划落 `state_json` |
-| A3 | 工具调用 | JSON Schema 校验 + 白名单 + 超时 + `(run_id, tool_call_id)` 幂等 |
-| A4 | 上下文工程 | token 预算分配 + 整轮裁剪 + 超阈值摘要（500 token 上限） |
-| A5 | 长期记忆 | pgvector HNSW 召回 + 时效衰减 + 哈希去重；`memory_recall`/`memory_write` 工具自主读写 + 开跑前预检索注入 |
-| A6 | 流式输出 | SSE 逐 token，TTFT 单独埋点 |
-| A7 | 断线续传 | `Last-Event-ID` + PG 事件表（`(run_id, seq)` 唯一）为主、Redis 热备（500 条 / 30 分钟）兜底回放 |
-| A8 | 中断恢复 | 状态机 + 60 秒租约 + `SKIP LOCKED` 抢占 + 断点续跑 |
-| A9 | 人工审批 | 高风险工具挂起，审批后恢复/终止 |
-| A10 | 结构化输出 | JSON mode + 校验失败带错误信息回灌重试 |
-| A11 | 多轮会话 | session / message / run 三层模型 |
-| A12 | 取消传播 | 客户端断开 → 级联取消，回收模型连接、信号量、配额预扣 |
-| A13 | 工具级并行 | 同轮工具调用有界并行（默认 4），事件乱序、上下文顺序可复现，单点失败降级 |
-| A14 | MCP 工具接入 | 启动期 `initialize` + `tools/list` 拉取远端工具并动态注册，复用 schema 校验、授权、幂等与审批；默认关闭，单 Server ≤ 50 个工具 |
-| A15 | query 入口治理 | 零宽字符清理 + 空白压缩 + 按 code point 限长，持久化 / embedding / prompt 共用同一份文本；规则化意图识别零额外模型调用 |
+| A1 | ReAct 循环 | Thought→Action→Observation，上限 12 步 |
+| A2 | 工具调用 | pydantic schema + 幂等 + 有界并发 + 单点失败降级 |
+| A3 | 五道闸 | 步数 / 工具数 / 墙钟 / token / 重复指纹 |
+| A4 | 协议自愈 | 回灌协议说明，限 2 次且计入步数 |
+| A5 | 人工审批 | interrupt 挂起 + checkpoint 续跑 + 双层幂等 |
+| A6 | 断线回放 | seq + `Last-Event-ID` + PG 主 / Redis 热备 |
+| A7 | 上下文预算 | token 分段裁剪 + 压缩提示 |
+| A8 | 长期记忆 | pgvector + 衰减重排 + 关键词兜底 + 离线评测 |
+| A9 | 流式输出 | SSE 逐段 `llm.delta` + TTFT 埋点 |
+| A10 | query 治理 | 清零宽字符、压缩空白、按 code point 限长 |
 
 ## 设计取舍与边界
 
-**为什么是单 Agent，而不是多 Agent 编排。** 多 Agent 的收益在角色分工，代价是上下文在 Agent 间复制、延迟与失败面成倍放大、成本无法归因到具体步骤。当前场景（资产查询、漏洞检索、报告生成）的工具数量与任务深度不足以支撑角色隔离，因此把复杂度投入到单 Agent 的可控性上：五道闸约束边界、协议守卫自愈输出、断点续跑兜住进程故障。多 Agent 是"任务确实需要不同角色持有不同上下文"时的解法，不是默认解法。
+**为什么单 Agent**：多 Agent 的收益在角色分工，代价是上下文在 Agent 间复制、失败面与延迟成倍放大、成本无法归因。当前场景（资产/漏洞/报告）不需要角色隔离，复杂度应该花在可控性上。
 
-**ReAct 与 Plan-Execute 的选择依据。** 步骤少、下一步强依赖上一步结果（先查资产再查其漏洞）走 ReAct；子任务可预先枚举、执行期不需要重新规划（为 N 个资产生成报告）走 Plan-Execute，避免每步重复全量推理、也便于把计划写入 `state_json` 断点续跑。默认 ReAct，由调用方按场景指定，不做自动切换——自动切换本身会引入一次额外的规划调用与判定错误。
+**为什么不自研编排**：手写引擎意味着自己维护状态机、checkpoint、恢复语义；LangGraph 把这些变成基础设施，代码量从 9,054 行降到 2,381 行，代价是多一层框架依赖与需要理解它的 interrupt 语义（节点在 resume 时从头重跑，因此节点体必须幂等）。
 
-**重复指纹只判"连续相同"。** 判据是 `(工具, 参数)` 连续 2 次一致，而非全局去重：同一工具不同参数（翻页、换 IP、换资产）是合法行为，全局去重会误杀正常重试路径。这也解释了为什么工具失败交给模型判断而不是框架硬重试——框架无法区分"参数写错"与"下游抖动"。
+**工具失败不重试**：重试交给模型（换参数/换路径），框架层硬重试会把"参数写错"放大成 2 倍下游压力并掩盖真实错误。
 
-**工具失败不重试的代价。** 下游瞬时抖动时，模型可能消耗一步重新发起同一调用；换来的是确定性失败不会被打成 2 倍流量，且错误原样暴露给模型与日志，而不是被重试掩盖。若后续要接真实下游，重试应下沉到 HTTP 客户端层并按幂等键去重，而不是放在编排层。
-
-**已知边界（面试如实说）。**
-1. LLM 调用不可续传，宕机恢复只能整步重发，因此单步成本受控、工具必须幂等——`(run_id, tool_call_id)` 唯一约束正是为此存在。
-2. 没有端到端 Agent 效果评测：只有检索链路的离线夹具与并发压测，任务成功率、答案质量未量化。
-3. MCP 仅实现 streamable HTTP，未覆盖 stdio 与旧版 SSE 传输。
-4. 召回为单路向量 + 关键词字面兜底，未引入 rerank 模型；阈值 0.75 偏保守，宁可少召回也不放大噪声。
-5. 审批超时（默认 30 分钟）由既有恢复任务对账收敛，没有独立调度器；超时判定精度受批次间隔影响。
+**已知边界**：
+1. 单进程订阅：多实例需换 Redis pub/sub（PG 回放已保证正确性，延迟上限 2s）；
+2. 无端到端效果评测：只有召回夹具与编排压测，任务成功率未量化；
+3. 工具是演示数据源；
+4. 未做 MCP、多 Agent、流式中断工具；
+5. token 计数是估算（CJK 1 字 ≈ 1 token），不是供应商返回的真实 usage。

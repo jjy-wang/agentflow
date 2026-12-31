@@ -2,90 +2,47 @@ name: ci
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
 
 jobs:
-  verify:
-    name: mvn verify (JDK 17)
+  unit:
     runs-on: ubuntu-latest
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          distribution: temurin
-          java-version: '17'
-          cache: maven
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q
 
-      - name: 编译 + 单测 + 集成测试 + ArchUnit + JaCoCo 门槛
-        run: mvn -B verify
-
-      - name: 上传 JaCoCo 报告
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: jacoco-report
-          path: target/site/jacoco/
-          retention-days: 7
-
-  k6-smoke:
-    name: k6 smoke（baseline）
+  integration:
     runs-on: ubuntu-latest
-    needs: verify
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: maven
-
-      - name: 构建应用与 mock-llm
-        run: |
-          mvn -B -q clean package -DskipTests
-          mvn -B -q -f mock-llm/pom.xml clean package -DskipTests
-
-      - name: 启动依赖中间件
-        run: docker compose up -d postgres redis rabbitmq
-
-      - name: 启动 mock-llm
-        run: |
-          nohup java -jar mock-llm/target/mock-llm-*.jar --server.port=9000 > mock-llm.log 2>&1 &
-          for i in $(seq 1 30); do
-            curl -sf http://localhost:9000/health && break || sleep 2
-          done
-
-      - name: 启动应用
-        run: |
-          nohup java -jar target/agentflow-*.jar \
-            --spring.profiles.active=local \
-            --DB_HOST=localhost --REDIS_HOST=localhost --MQ_HOST=localhost \
-            > app.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf http://localhost:8080/actuator/health && break || sleep 2
-          done
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
         env:
-          DB_HOST: localhost
-          REDIS_HOST: localhost
-          MQ_HOST: localhost
-          LLM_MOCK_BASE_URL: http://localhost:9000
-
-      - name: 安装 k6
-        # 不走 k6 官方 apt 源：新 runner 镜像上该源 GPG 校验失败（NO_PUBKEY），
-        # 直接用官方 release 二进制，避免 CI 因基础设施漂移长期变红。
-        run: |
-          K6_VERSION=v0.54.0
-          curl -sSLo /tmp/k6.tgz \
-            "https://github.com/grafana/k6/releases/download/${K6_VERSION}/k6-${K6_VERSION}-linux-amd64.tar.gz"
-          tar -xzf /tmp/k6.tgz -C /tmp
-          sudo mv "/tmp/k6-${K6_VERSION}-linux-amd64/k6" /usr/local/bin/k6
-          k6 version
-
-      - name: k6 baseline 冒烟（缩时版）
-        run: k6 run --vus 10 --duration 30s loadtest/baseline.js
+          POSTGRES_USER: agentflow
+          POSTGRES_PASSWORD: agentflow
+          POSTGRES_DB: agentflow
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agentflow -d agentflow"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      AGENTFLOW_TEST_PG: "1"
+      AGENTFLOW_DATABASE_URL: postgresql://agentflow:agentflow@localhost:5432/agentflow
+      AGENTFLOW_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest tests/test_pg_integration.py -q

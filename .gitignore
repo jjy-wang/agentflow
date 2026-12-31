@@ -1,11 +1,16 @@
-# Maven
-target/
-*.jar.original
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+htmlcov/
+.coverage
 
-# 构建与测试产物
-*.log
-*.exec
-*.hprof
+# 本地配置（含密钥时不要提交）
+.env
 
 # IDE
 .idea/
@@ -16,7 +21,4 @@ target/
 # 系统
 .DS_Store
 Thumbs.db
-
-# 本地配置（含密钥时不要提交）
-.env
-application-local.yml
+*.log
